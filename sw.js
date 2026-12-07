@@ -28,6 +28,9 @@ self.addEventListener('fetch', e => {
   if (r.method !== 'GET') return;
   const u = new URL(r.url);
   if (u.origin !== self.location.origin) return;           // Supabase وأي دومين خارجي: من الشبكة مباشرة
+  const scope = new URL(self.registration.scope).pathname;
+  const isApp = u.pathname === scope || u.pathname === scope + 'index.html';
+  if (r.mode === 'navigate' && !isApp) return;              // ملفات زي madad.apk و privacy.html: من الشبكة زي ما هي
   if (r.mode === 'navigate') {                               // فتح البرنامج: من الكاش فوراً
     e.respondWith(caches.match('./index.html').then(c => c || fetch(r)));
     return;
