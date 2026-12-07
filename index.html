@@ -14495,12 +14495,15 @@ function renderLogin() {
       <svg class="lg-curve" viewBox="0 0 390 70" preserveAspectRatio="none" aria-hidden="true"><path d="M0,58 C110,66 230,46 390,4 L390,70 L0,70 Z" fill="#f8f5ef"/><path d="M150,58 C250,48 320,30 390,4" fill="none" stroke="#c49a50" stroke-width="2.5"/></svg>
       <svg class="lg-waves" viewBox="0 0 1200 120" preserveAspectRatio="none" aria-hidden="true"><path d="M0,70 C250,20 520,95 800,60 C980,38 1100,20 1200,10 L1200,120 L0,120 Z" fill="#c49a50"/><path d="M0,88 C260,40 540,115 820,78 C990,56 1110,48 1200,40 L1200,120 L0,120 Z" fill="#13294b"/><path d="M0,104 C300,70 600,128 900,98 C1040,84 1130,82 1200,80 L1200,120 L0,120 Z" fill="#0d1f3c"/></svg>
     </div></div></div><div id="modal"></div><div id="toast" class="toast-box"></div>`;
-  $('#loginForm').onsubmit = e => {
+  $('#loginForm').onsubmit = async e => {
     e.preventDefault();
-    const u = DB.users.find(x => x.username === $('#lu').value.trim().toLowerCase());
     const err = m => { $('#loginErr').textContent = m; $('#loginErr').classList.remove('d-none'); };
     const lk = $('#lu').value.trim().toLowerCase(), left = lockLeft('u:' + lk);
     if (left) return err(`محاولات دخول كتير غلط — الحساب مقفول مؤقتاً، جرّب بعد ${left} دقيقة`);
+    const btn = $('.btn-login'); btn.disabled = true;
+    let sr = null; try { sr = await serverLogin(lk, $('#lp').value); } finally { btn.disabled = false; }
+    if (sr && sr.error) { lockFail('u:' + lk); return err(sr.error); }
+    const u = DB.users.find(x => x.username === lk);
     if (!u || !pwCheck(u, $('#lp').value)) { const r = lockFail('u:' + lk); return err('اسم المستخدم أو كلمة المرور غير صحيحة' + (r < LOCK_N && r <= 2 ? ` — فاضل ${r} محاولات قبل القفل` : '')); }
     lockOk('u:' + lk);
     if (!u.active) return err('هذا الحساب غير مفعّل. تواصل مع مدير النظام.');
@@ -18741,212 +18744,275 @@ function bkBind() { $$('[data-bkexp]').forEach(b => b.onclick = backupExport); $
 { const vd = VIEWS.dashboard, ad = AFTER.dashboard; VIEWS.dashboard = () => bkBanner() + vd(); AFTER.dashboard = () => { ad && ad(); bkBind(); }; }
 
 // =====================================================================
-//  مزامنة مع Supabase
-//  الفلسفة: المتصفح نسخة محلية سريعة. كل save() بيكتب localStorage
-//  فوراً، وبيدفع للسيرفر في الخلفية. الخادم هو المصدر الحقيقي.
-//  التحميل بيحصل في الخلفية لما البرنامج يفتح، والفروق بتتطبّق مع إعادة الرسم.
+//  مزامنة دائمة مع Supabase
+//  - الدخول بالاسم وكلمة السر العادية = الجهاز يتربط بالخادم لوحده (session token)
+//  - كل حفظ بيترفع بعد أقل من ثانية، وكل 8 ثواني الجهاز بيتأكد من تعديلات الأجهزة التانية
+//  - من غير نت: الشغل بيتحفظ على الجهاز ويترفع أول ما النت يرجع
+//  - جهازين عدّلوا في نفس الوقت: دمج ثلاثي (آخر نسخة متزامنة / الجهاز / الخادم) بدل ما واحد يمسح التاني
 // =====================================================================
 const SUPA_URL = 'https://behvapqbcuadlmznvrlv.supabase.co';
 const SUPA_KEY = 'sb_publishable_3do50NfW-nul8MQmCVWS9Q_ife9lKE9';
-const SEC_KEY = 'madad-sync-secret';
-const VER_KEY = 'madad-sync-version';
+const SY_CRED = 'madad-sync-secret', SY_VER = 'madad-sync-version', SY_DIRTY = 'madad-sync-dirty', SY_LAST = 'madad-sync-last';
+const SY_POLL_MS = 8000, SY_PUSH_MS = 600;
 
-const Sync = (() => {
-  let secret = null, localVersion = 0, pushing = null, pushPending = null, pushTimer = null;
-  let state = 'unknown';  // unknown | unconfigured | online | pushing | pulling | conflict | offline
-  let lastError = ''; const listeners = [];
-  const setState = s => { if (state !== s) { state = s; listeners.forEach(f => { try { f(s); } catch (e) {} }); } };
-
-  try { secret = localStorage.getItem(SEC_KEY) || null; localVersion = +localStorage.getItem(VER_KEY) || 0; } catch (e) { }
-  setState(secret ? 'online' : 'unconfigured');
-
-  async function rpc(name, body, opts) {
-    try {
-      const r = await fetch(`${SUPA_URL}/rest/v1/rpc/${name}`, {
-        method: 'POST',
-        headers: { apikey: SUPA_KEY, Authorization: `Bearer ${SUPA_KEY}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(body),
-        signal: opts && opts.signal
-      });
-      const t = await r.text();
-      if (!r.ok) { const e = new Error(t || `HTTP ${r.status}`); e.status = r.status; e.body = t; throw e; }
-      return t ? JSON.parse(t) : null;
-    } catch (e) {
-      if (!e.status) { setState('offline'); lastError = 'لا يوجد اتصال بالخادم'; }
-      throw e;
-    }
-  }
-
-  function saveLocal() { try { localStorage.setItem(SEC_KEY, secret || ''); localStorage.setItem(VER_KEY, String(localVersion)); } catch (e) { } }
-
-  async function initServer(newSecret) {
-    await rpc('init_secret', { p_secret: newSecret });
-    secret = newSecret; localVersion = 0; saveLocal(); setState('online');
-  }
-  async function connectExisting(testSecret) {
-    const r = await rpc('app_read', { p_secret: testSecret });
-    const row = Array.isArray(r) ? r[0] : r;
-    secret = testSecret; localVersion = Number(row.version || 0); saveLocal(); setState('online');
-    return row;
-  }
-  async function rotate(oldSec, newSec) {
-    await rpc('rotate_secret', { p_old: oldSec, p_new: newSec });
-    secret = newSec; saveLocal();
-  }
-  function forget() { secret = null; localVersion = 0; saveLocal(); setState('unconfigured'); }
-
-  async function pull() {
-    if (!secret) throw new Error('no_secret');
-    setState('pulling');
-    const r = await rpc('app_read', { p_secret: secret });
-    const row = Array.isArray(r) ? r[0] : r;
-    localVersion = Number(row.version || 0); saveLocal(); setState('online');
-    return row;
-  }
-
-  // CAS push. If conflict, raises and state becomes 'conflict'.
-  async function push(data, by) {
-    if (!secret) return;
-    if (pushing) { pushPending = { data, by }; return; }
-    setState('pushing');
-    try {
-      const newV = await rpc('app_write', { p_secret: secret, p_data: data, p_expected_version: localVersion, p_by: by || '' });
-      localVersion = Number(newV); saveLocal(); setState('online'); lastError = '';
-    } catch (e) {
-      const msg = String(e.message || '');
-      if (msg.includes('VERSION_CONFLICT')) { setState('conflict'); lastError = 'جهاز تاني حدّث البيانات — اضغط "تحديث" عشان تجيب آخر نسخة'; }
-      else if (e.status === 401 || msg.includes('Wrong secret')) { setState('unconfigured'); lastError = 'كلمة سر المزامنة اتغيّرت — أعد الربط'; forget(); }
-      throw e;
-    } finally {
-      const next = pushPending; pushPending = null; pushing = null;
-      if (next) setTimeout(() => push(next.data, next.by).catch(() => { }), 10);
-    }
-  }
-
-  // Debounced push: call after every save(). Sends a snapshot of DB.
-  function schedule(getData, by) {
-    if (!secret || state === 'conflict') return;
-    clearTimeout(pushTimer);
-    pushTimer = setTimeout(() => { pushing = push(getData(), by); pushing.catch(() => { }); }, 350);
-  }
-
-  // Files: upload to Supabase Storage via signed URL
-  async function uploadFile(fid, blob) {
-    if (!secret) return;
-    const up = await rpc('file_upload_url', { p_secret: secret, p_fid: fid });
-    const path = up.signed_url || up.signedUrl || up.url; if (!path) throw new Error('no upload url');
-    const url = path.startsWith('http') ? path : SUPA_URL + '/storage/v1' + path;
-    const r = await fetch(url, { method: 'PUT', headers: { 'Content-Type': blob.type || 'application/octet-stream', 'x-upsert': 'true' }, body: blob });
-    if (!r.ok) throw new Error('upload HTTP ' + r.status);
-    try { await rpc('file_register', { p_secret: secret, p_fid: fid, p_name: blob.name || '', p_mime: blob.type || '', p_size: blob.size || 0 }); } catch (e) { }
-  }
-  async function fetchFile(fid) {
-    if (!secret) return null;
-    let url;
-    try { url = await rpc('file_get_url', { p_secret: secret, p_fid: fid }); } catch (e) { return null; }
-    if (!url) return null;
-    const full = url.startsWith('http') ? url : SUPA_URL + '/storage/v1' + url;
-    const r = await fetch(full); if (!r.ok) return null;
-    const blob = await r.blob();
-    return blob;
-  }
-
-  return {
-    rpc, initServer, connectExisting, rotate, forget, pull, push, schedule, uploadFile, fetchFile,
-    on: f => (listeners.push(f), () => { const i = listeners.indexOf(f); if (i >= 0) listeners.splice(i, 1); }),
-    get state() { return state; }, get version() { return localVersion; }, get secret() { return secret; }, get lastError() { return lastError; },
-    setConflictResolved() { setState('online'); }
-  };
+// --- تخزين "آخر نسخة متزامنة" في IndexedDB (ممكن تكون كبيرة على localStorage) ---
+const SyncKV = (() => {
+  let dbp = null;
+  const open = () => dbp ||= new Promise((res, rej) => { const r = indexedDB.open('madad-sync', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  const run = (mode, fn) => open().then(db => new Promise((res, rej) => { const t = db.transaction('kv', mode), q = fn(t.objectStore('kv')); t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); }));
+  return { get: k => run('readonly', s => s.get(k)).catch(() => null), set: (k, v) => run('readwrite', s => s.put(v, k)).catch(() => { }), del: k => run('readwrite', s => s.delete(k)).catch(() => { }) };
 })();
 
-// ---------- ربط بالحفظ والقراءة ----------
-// save() بعد ما يكتب localStorage يدفع نسخة للسيرفر
-(() => {
-  const origSave = save;
-  save = function () { origSave.apply(this, arguments); try { Sync.schedule(() => DB, (window.ME && ME.name) || ''); } catch (e) { } };
-})();
-
-// بعد تسجيل الدخول: اسحب أحدث نسخة من السيرفر مرة واحدة واعمل render
-async function syncBoot() {
-  if (!Sync.secret || !ME) return;
-  try {
-    const row = await Sync.pull();
-    const srv = row && row.data;
-    if (srv && typeof srv === 'object' && Object.keys(srv).length) {
-      DB = srv; localStorage.setItem(KEY, JSON.stringify(DB));
-      render(); toast('تمت مزامنة البيانات مع الخادم');
+// --- دمج ثلاثي ---
+const syEq = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+const syIsObj = v => v && typeof v === 'object' && !Array.isArray(v);
+const syIdArr = a => Array.isArray(a) && a.every(x => syIsObj(x) && x.id != null);
+function syMergeArr(b, l, s, path, notes) {
+  if (syIdArr(b || []) && syIdArr(l) && syIdArr(s)) {
+    const B = new Map((b || []).map(x => [x.id, x])), L = new Map(l.map(x => [x.id, x])), S = new Map(s.map(x => [x.id, x]));
+    const out = [];
+    for (const sv of s) {
+      const id = sv.id, inB = B.has(id), lv = L.get(id);
+      if (lv === undefined) { if (!inB || !syEq(sv, B.get(id))) out.push(sv); continue; }        // اتمسح عندي: يتمسح إلا لو الخادم عدّله
+      if (!inB && !syEq(lv, sv)) { out.push(sv); notes.push({ path, item: lv }); continue; }     // نفس الرقم اتعمل على الجهازين: الاتنين يفضلوا، سجل الجهاز ده ياخد رقم جديد
+      out.push(syEq(lv, B.get(id)) ? sv : lv);                                                    // لو عدّلته أنا: تعديلي، غير كده: الخادم
     }
-  } catch (e) { toast('تعذّرت المزامنة: ' + (e.message || ''), 'warning'); }
+    for (const lv of l) {
+      if (S.has(lv.id)) continue;
+      if (B.has(lv.id) && syEq(lv, B.get(lv.id))) continue;                                       // اتمسح على الخادم ومحدش عدّله عندي
+      out.push(lv);                                                                               // جديد عندي (أو عدّلته واتمسح هناك)
+    }
+    return out;
+  }
+  if (syEq(l, b)) return s; if (syEq(s, b)) return l;
+  const seen = new Set(s.map(x => JSON.stringify(x)));                                            // مصفوفة من غير أرقام (زي السجل): اتحاد
+  return s.concat(l.filter(x => !seen.has(JSON.stringify(x))));
+}
+function syMerge(b, l, s, path = '', notes = []) {
+  if (syEq(l, s)) return l;
+  if (b === undefined || b === null) { if (l === undefined) return s; if (s === undefined) return l; }
+  if (syEq(l, b)) return s;
+  if (syEq(s, b)) return l;
+  if (Array.isArray(l) && Array.isArray(s)) return syMergeArr(Array.isArray(b) ? b : [], l, s, path, notes);
+  if (syIsObj(l) && syIsObj(s)) {
+    const bo = syIsObj(b) ? b : {}, out = {};
+    for (const k of new Set([...Object.keys(s), ...Object.keys(l)])) {
+      if (typeof l[k] === 'number' && typeof s[k] === 'number' && (/^next/.test(k) || k === 'v')) { out[k] = Math.max(l[k], s[k]); continue; }
+      const v = syMerge(bo[k], l[k], s[k], path ? path + '.' + k : k, notes);
+      if (v !== undefined) out[k] = v;
+    }
+    return out;
+  }
+  return l;                                                                                       // تعارض في قيمة واحدة: تعديل الجهاز ده
 }
 
-// ---------- ملفات: ارفع لـ Storage مع التخزين المحلي ----------
+// سجل جديد اتعمل على جهازين بنفس الرقم: سجل الجهاز ده ياخد رقم جديد، وأي سجل جديد بيشاور عليه يتعدّل معاه
+const SY_COUNTER = { bens: 'nextBen', dists: 'nextDist', donors: 'nextDonor', donations: 'nextDonation', users: 'nextUser', programs: 'nextProg', stock: 'nextStock', moves: 'nextMove', packs: 'nextPack', weekly: 'nextWeekly', tx: 'nextTx', notes: 'nextNote', studies: 'nextStudy', ptypes: 'nextPtype', mealTypes: 'nextMealType', equip: 'nextEquip', vols: 'nextVol', vstock: 'nextVItem', vin: 'nextVin', vout: 'nextVout', receivers: 'nextRecv' };
+const SY_REFS = { bens: ['ben'], donors: ['donor'], programs: ['prog'], dists: ['dist'], donations: ['don'], studies: ['study'], ptypes: ['ptype'], mealTypes: ['mt'], stock: ['item'], vstock: ['item'], vols: ['vol'], users: ['by', 'manager', 'to'] };
+function syRehome(M, B, notes) {
+  const moved = [];
+  for (const { path, item } of notes) {
+    if (path.includes('.') || !Array.isArray(M[path])) continue;
+    const arr = M[path], nid = arr.reduce((m, x) => Math.max(m, +x.id || 0), 0) + 1, copy = { ...item, id: nid };
+    if (path === 'bens' && copy.serial != null) { const ns = arr.reduce((m, x) => Math.max(m, +x.serial || 0), 0) + 1; copy.serial = ns; if (!(M.nextSerial > ns)) M.nextSerial = ns + 1; }
+    if (path === 'donors' && copy.code != null) copy.code = arr.reduce((m, x) => Math.max(m, +x.code || 0), 0) + 1;
+    arr.push(copy); const ck = SY_COUNTER[path]; if (ck && !(M[ck] > nid)) M[ck] = nid + 1;
+    moved.push({ path, from: item.id, to: nid });
+  }
+  if (!moved.length) return [];
+  const isNew = (col, x) => !(Array.isArray(B && B[col]) && B[col].some(y => y.id === x.id));
+  const fix = (o, col) => { if (Array.isArray(o)) return o.forEach(v => fix(v, col)); if (!syIsObj(o)) return; for (const k of Object.keys(o)) { const m = moved.find(mv => (SY_REFS[mv.path] || []).includes(k) && o[k] === mv.from && !(col === mv.path)); if (m) o[k] = m.to; else if (o[k] && typeof o[k] === 'object') fix(o[k], col); } };
+  for (const col of Object.keys(M)) if (Array.isArray(M[col]) && syIdArr(M[col])) M[col].forEach(x => { if (isNew(col, x)) fix(x, col); });
+  return moved;
+}
+
+const Sync = (() => {
+  let cred = null, version = 0, base = null, state = 'off', lastErr = '', pushing = false, again = false, timer = null, editSeq = 0, dirty = false, last = null;
+  const listeners = [];
+  try { cred = localStorage.getItem(SY_CRED) || null; version = +localStorage.getItem(SY_VER) || 0; dirty = localStorage.getItem(SY_DIRTY) === '1'; last = localStorage.getItem(SY_LAST); } catch (e) { }
+  const persist = () => { try { cred ? localStorage.setItem(SY_CRED, cred) : localStorage.removeItem(SY_CRED); localStorage.setItem(SY_VER, String(version)); localStorage.setItem(SY_DIRTY, dirty ? '1' : '0'); last && localStorage.setItem(SY_LAST, last); } catch (e) { } };
+  const setState = (s, err) => { if (err !== undefined) lastErr = err; if (s !== state) { state = s; listeners.forEach(f => { try { f(s); } catch (e) { } }); } };
+  const baseReady = SyncKV.get('base').then(b => { base = b || null; });
+  setState(cred ? 'online' : 'off');
+
+  async function rpc(name, body) {
+    let r;
+    try {
+      r = await fetch(`${SUPA_URL}/rest/v1/rpc/${name}`, { method: 'POST', headers: { apikey: SUPA_KEY, Authorization: `Bearer ${SUPA_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    } catch (e) { setState('offline', 'مفيش اتصال بالإنترنت — الشغل بيتحفظ على الجهاز'); const x = new Error('offline'); x.offline = true; throw x; }
+    const t = await r.text();
+    if (!r.ok) { const x = new Error(t || ('HTTP ' + r.status)); x.status = r.status; throw x; }
+    return t ? JSON.parse(t) : null;
+  }
+  const authLost = () => { cred = null; persist(); setState('off', 'انتهت جلسة الربط — سجّل خروج وادخل تاني'); };
+  const snapshot = () => JSON.parse(JSON.stringify(DB));
+  const setBase = b => { base = JSON.parse(JSON.stringify(b)); SyncKV.set('base', base); };   // نسخة منفصلة: تعديلات الجهاز ماتلمسش النسخة المرجعية
+
+  // استبدال بيانات الجهاز بالنسخة المدموجة + تحديث الشاشة لو مفيش فورم مفتوح
+  function applyData(d) {
+    DB = d;
+    try { localStorage.setItem(KEY, JSON.stringify(DB)); } catch (e) { }
+    if (ME) { const me = DB.users.find(u => u.id === ME.id && u.active !== false); if (!me) { setSession(null); document.body.innerHTML = ''; render(); return; } ME = me; }
+    if (ME && !document.querySelector('#modal > *')) render();
+  }
+
+  // اسحب من الخادم وادمج مع تعديلات الجهاز
+  async function mergeIn() {
+    await baseReady;
+    const r = await rpc('app_read', { p_secret: cred }); const row = Array.isArray(r) ? r[0] : r;
+    const S = row.data || {}, notes = [];
+    const L = DB, B = base || (dirty ? null : L);
+    const M = Object.keys(S).length ? syMerge(B, L, S, '', notes) : L;
+    const moved = syRehome(M, B, notes);
+    version = +row.version; setBase(S); last = new Date().toISOString(); persist();
+    if (!syEq(M, L)) applyData(M);
+    if (moved.length) toast(`اتسجلت حاجات على جهازين في نفس الوقت — اتحفظ الاتنين، وسجل الجهاز ده اتغير رقمه (${moved.map(m => m.from + '←' + m.to).slice(0, 3).join('، ')})`, 'warning');
+    return !syEq(M, S);                                                                            // true = الجهاز عنده حاجات لسه مارفعتش
+  }
+
+  async function push() {
+    if (!cred) return;
+    if (pushing) { again = true; return; }
+    pushing = true; setState('pushing');
+    try {
+      for (let i = 0; i < 4; i++) {
+        const seq = editSeq, snap = snapshot();
+        try {
+          const v = await rpc('app_write', { p_secret: cred, p_data: snap, p_expected_version: version, p_by: (ME && ME.name) || '' });
+          version = +v; setBase(snap); last = new Date().toISOString(); if (seq === editSeq) dirty = false; persist(); setState('online', ''); break;
+        } catch (e) {
+          if (String(e.message).includes('VERSION_CONFLICT')) { setState('pulling'); const more = await mergeIn(); if (!more) { dirty = false; persist(); setState('online', ''); break; } continue; }
+          if (String(e.message).includes('Wrong secret')) { authLost(); break; }
+          throw e;
+        }
+      }
+    } catch (e) { if (!e.offline) setState('error', 'تعذّر الحفظ على الخادم: ' + String(e.message).slice(0, 120)); }
+    finally { pushing = false; if (again) { again = false; schedule(); } }
+  }
+  function schedule() { if (!cred) return; clearTimeout(timer); timer = setTimeout(push, SY_PUSH_MS); }
+  function markDirty() { editSeq++; dirty = true; persist(); schedule(); }
+
+  async function poll() {
+    if (!cred || pushing || !ME) return;
+    try {
+      if (dirty) return push();
+      const v = await rpc('app_version', { p_secret: cred });
+      if (+v > version) { setState('pulling'); const more = await mergeIn(); setState('online', ''); if (more) { dirty = true; persist(); push(); } }
+      else setState('online', '');
+    } catch (e) { if (String(e.message).includes('Wrong secret')) authLost(); }
+  }
+
+  // الدخول على الخادم: يرجع null لو مفيش نت أو الخادم فاضي (يكمل دخول محلي)
+  async function login(user, pw) {
+    let r;
+    try { r = await rpc('app_login', { p_user: user, p_pw: pw }); } catch (e) { return null; }
+    if (!r || r.error === 'empty') return null;
+    if (r.error === 'locked') return { error: `محاولات دخول كتير غلط — الحساب مقفول مؤقتاً، جرّب بعد ${r.minutes} دقيقة` };
+    if (r.error === 'bad') return { error: 'اسم المستخدم أو كلمة المرور غير صحيحة' };
+    if (r.error === 'inactive') return { error: 'هذا الحساب غير مفعّل. تواصل مع مدير النظام.' };
+    if (!r.token) return null;
+    await baseReady;
+    const S = r.data, keepLocal = dirty && base;                                                  // تعديلات اتعملت على الجهاز ده من غير نت قبل كده
+    const nt = [], M = keepLocal ? syMerge(base, DB, S, '', nt) : S; if (keepLocal) syRehome(M, base, nt);
+    cred = r.token; version = +r.version; setBase(S); last = new Date().toISOString(); dirty = !syEq(M, S); persist();
+    DB = M; try { localStorage.setItem(KEY, JSON.stringify(DB)); } catch (e) { } load();
+    setState('online', '');
+    if (dirty) schedule();
+    return { ok: true };
+  }
+  async function logout() {
+    const c = cred; if (!c) return;
+    clearTimeout(timer); if (dirty) { try { await push(); } catch (e) { } }
+    cred = null; persist(); setState('off', '');
+    if (c.startsWith('st_')) rpc('app_logout', { p_token: c }).catch(() => { });
+  }
+  // تهيئة خادم فاضي لأول مرة (مدير النظام بس)
+  async function initServer() {
+    const sec = 'dev_' + hex(crypto.getRandomValues(new Uint8Array(24)));
+    await rpc('init_secret', { p_secret: sec });
+    cred = sec; version = 0; persist(); await push();
+  }
+
+  async function uploadFile(fid, blob) {
+    if (!cred) return;
+    const up = await rpc('file_upload_url', { p_secret: cred, p_fid: fid });
+    const p = up && (up.signed_url || up.signedUrl || up.url); if (!p) return;
+    const url = p.startsWith('http') ? p : SUPA_URL + '/storage/v1' + p;
+    const r = await fetch(url, { method: 'PUT', headers: { 'Content-Type': blob.type || 'application/octet-stream', 'x-upsert': 'true' }, body: blob });
+    if (!r.ok) throw new Error('upload ' + r.status);
+    rpc('file_register', { p_secret: cred, p_fid: fid, p_name: blob.name || '', p_mime: blob.type || '', p_size: blob.size || 0 }).catch(() => { });
+  }
+  async function fetchFile(fid) {
+    if (!cred) return null;
+    let u; try { u = await rpc('file_get_url', { p_secret: cred, p_fid: fid }); } catch (e) { return null; }
+    if (!u) return null;
+    const r = await fetch(u.startsWith('http') ? u : SUPA_URL + '/storage/v1' + u); return r.ok ? r.blob() : null;
+  }
+
+  addEventListener('online', () => { if (cred) { setState('online', ''); poll(); } });
+  addEventListener('offline', () => { if (cred) setState('offline', 'مفيش اتصال بالإنترنت — الشغل بيتحفظ على الجهاز'); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+  setInterval(() => { if (!document.hidden) poll(); }, SY_POLL_MS);
+
+  return {
+    rpc, login, logout, initServer, push, poll, markDirty, uploadFile, fetchFile, mergeIn,
+    on: f => { listeners.push(f); },
+    get state() { return state; }, get version() { return version; }, get connected() { return !!cred; },
+    get dirty() { return dirty; }, get last() { return last; }, get lastError() { return lastErr; }
+  };
+})();
+window.Sync = Sync; window.syMerge = syMerge;
+try { Object.defineProperty(window, 'DB', { get: () => DB, configurable: true }); window.madadSave = () => save(); } catch (e) { }  // للاختبار والتشخيص
+
+// ---------- ربط بالبرنامج ----------
+(() => { const s0 = save; save = function () { s0.apply(this, arguments); try { Sync.markDirty(); } catch (e) { } }; })();
+async function serverLogin(user, pw) { return Sync.login(user, pw); }
 (() => {
-  const origPut = FileStore.put;
-  FileStore.put = async function (rec) { const r = await origPut.call(this, rec); try { if (Sync.secret && rec && rec.blob instanceof Blob) Sync.uploadFile(rec.id, rec.blob).catch(() => { }); } catch (e) { } return r; };
-  const origFileUrl = fileUrl;
+  const ss = setSession;
+  setSession = function (u) { const was = ME; ss(u); if (!u && was) Sync.logout(); if (u) setTimeout(() => Sync.poll(), 300); };
+})();
+(() => {
+  const put0 = FileStore.put;
+  FileStore.put = async function (rec) { const r = await put0.call(this, rec); try { if (Sync.connected && rec && rec.blob instanceof Blob) Sync.uploadFile(rec.id, rec.blob).catch(() => { }); } catch (e) { } return r; };
+  const url0 = fileUrl;
   fileUrl = async function (id) {
-    const u = await origFileUrl(id); if (u) return u;
-    // محلياً مش موجود — جرّب من السيرفر
-    try { const blob = await Sync.fetchFile(id); if (blob) { await FileStore.put({ id, blob, type: blob.type, name: '', at: new Date().toISOString() }); return await origFileUrl(id); } } catch (e) { }
+    const u = await url0(id); if (u) return u;
+    try { const b = await Sync.fetchFile(id); if (b) { await put0.call(FileStore, { id, blob: b, type: b.type, name: '', at: new Date().toISOString() }); return await url0(id); } } catch (e) { }
     return null;
   };
 })();
 
-// ---------- واجهة: كارت الإعدادات + مؤشر الحالة ----------
+// ---------- الواجهة ----------
+function syncAgo() { const l = Sync.last; if (!l) return ''; const m = Math.round((Date.now() - new Date(l)) / 60000); return m < 1 ? 'الآن' : m < 60 ? `من ${m} دقيقة` : `من ${Math.round(m / 60)} ساعة`; }
 function syncBadge() {
-  const s = Sync.state, v = Sync.version;
-  const map = { unknown: ['', 'bi-cloud', ''], unconfigured: ['bg-light text-muted', 'bi-cloud-slash', 'غير مربوط'], online: ['bg-success-subtle text-success', 'bi-cloud-check', `مزامن · v${v}`], pulling: ['bg-info-subtle text-info', 'bi-cloud-arrow-down', 'جاري التحميل…'], pushing: ['bg-info-subtle text-info', 'bi-cloud-arrow-up', 'جاري الحفظ…'], conflict: ['bg-warning-subtle text-warning', 'bi-exclamation-triangle', 'تعارض — اضغط للتحديث'], offline: ['bg-danger-subtle text-danger', 'bi-cloud-slash', 'بدون اتصال'] };
-  const [cls, ic, lbl] = map[s] || ['', 'bi-cloud', s];
-  return `<button id="syncBadge" class="btn btn-sm ${cls} d-none d-md-flex align-items-center gap-1 me-2" style="border:none" title="${esc(Sync.lastError || lbl)}"><i class="bi ${ic}"></i><span class="small">${esc(lbl)}</span></button>`;
+  const s = Sync.state;
+  const M = { off: ['bg-light text-muted', 'bi-cloud-slash', 'مش متصل بالخادم'], online: ['bg-success-subtle text-success', 'bi-cloud-check', 'محفوظ'], pushing: ['bg-info-subtle text-info', 'bi-cloud-arrow-up', 'بيحفظ…'], pulling: ['bg-info-subtle text-info', 'bi-cloud-arrow-down', 'بيحدّث…'], offline: ['bg-warning-subtle text-warning', 'bi-wifi-off', Sync.dirty ? 'من غير نت — هيترفع لما النت يرجع' : 'من غير نت'], error: ['bg-danger-subtle text-danger', 'bi-exclamation-triangle', 'مشكلة في الحفظ'] };
+  const [c, ic, l] = M[s] || M.off;
+  return `<button id="syncBadge" class="btn btn-sm ${c} d-flex align-items-center gap-1 me-2" style="border:none" title="${esc(Sync.lastError || l)}"><i class="bi ${ic}"></i><span class="small d-none d-md-inline">${esc(l)}</span></button>`;
 }
 function syncCard() {
   if (ME.role !== 'admin') return '';
-  const linked = !!Sync.secret, s = Sync.state;
-  return `<div class="card mb-3"><div class="card-header d-flex align-items-center gap-2"><i class="bi bi-cloud-check text-primary"></i> المزامنة مع الخادم (Supabase)
-    ${linked ? `<span class="badge bg-success ms-auto">${esc(s)} · v${Sync.version}</span>` : '<span class="badge bg-secondary ms-auto">غير مربوط</span>'}</div>
-    <div class="card-body small">
-    ${linked
-      ? `<div>البيانات بتتحفظ على <b>Supabase</b> لوحدها — كل الأجهزة اللي ربطتها بنفس كلمة السر بتشوف نفس البيانات في نفس اللحظة.</div>
-         <div class="mt-2 d-flex gap-2 flex-wrap"><button class="btn btn-sm btn-outline-primary" data-syncpull><i class="bi bi-arrow-clockwise"></i> اسحب أحدث نسخة</button><button class="btn btn-sm btn-outline-secondary" data-syncpush><i class="bi bi-cloud-upload"></i> ارفع بيانات هذا الجهاز الآن</button><button class="btn btn-sm btn-outline-warning" data-syncrot><i class="bi bi-key"></i> غيّر كلمة سر المزامنة</button><button class="btn btn-sm btn-outline-danger" data-syncoff><i class="bi bi-cloud-slash"></i> افصل هذا الجهاز</button></div>`
-      : `<div>البيانات لسه في المتصفح بس. فعّل المزامنة عشان الموظفين كلهم يشوفوا نفس البيانات، والنسخ الاحتياطي يبقى على السيرفر.</div>
-         <div class="mt-2 d-flex gap-2 flex-wrap"><button class="btn btn-sm btn-primary" data-syncinit><i class="bi bi-cloud-plus"></i> فعّل المزامنة (أول مرة)</button><button class="btn btn-sm btn-outline-primary" data-synclink><i class="bi bi-link-45deg"></i> ربط هذا الجهاز بخادم موجود</button></div>`}
+  const on = Sync.connected;
+  return `<div class="card mb-3"><div class="card-header d-flex align-items-center gap-2"><i class="bi bi-cloud-check text-primary"></i> الحفظ على الخادم
+    <span class="badge ms-auto ${on ? 'bg-success' : 'bg-secondary'}">${on ? 'متصل دايماً' : 'مش متصل'}</span></div><div class="card-body small">
+    ${on ? `<div>أي جهاز بيدخل بحسابه بيتربط بالخادم لوحده. كل تعديل بيتحفظ خلال ثانية، والتعديلات من الأجهزة التانية بتظهر خلال ثواني.</div>
+      <div class="text-muted mt-1">آخر مزامنة: ${syncAgo() || '—'} · نسخة الخادم رقم ${Sync.version}${Sync.lastError ? ` · <span class="text-danger">${esc(Sync.lastError)}</span>` : ''}</div>
+      <button class="btn btn-sm btn-outline-primary mt-2" data-syncnow><i class="bi bi-arrow-repeat"></i> زامن دلوقتي</button>`
+    : `<div>الجهاز ده مش متصل بالخادم دلوقتي. اعمل خروج وادخل تاني وانت متصل بالإنترنت، وهيتربط لوحده.</div>
+      <div class="text-muted mt-2">لو الخادم لسه فاضي خالص (أول تشغيل):</div><button class="btn btn-sm btn-outline-primary mt-1" data-syncinit><i class="bi bi-cloud-plus"></i> ارفع بيانات الجهاز ده لخادم جديد</button>`}
     </div></div>`;
 }
 function syncBind() {
-  $$('[data-syncinit]').forEach(b => b.onclick = () => modal('تفعيل المزامنة لأول مرة', `<p class="small">دي أول مرة بتربط البرنامج بالخادم. كلمة السر دي <b>مش</b> كلمة سر دخولك — دي كلمة سر الأجهزة المسموح لها تشوف البيانات. احفظها عندك وشاركها بس مع الأجهزة اللي بتثق فيها.</p><label class="form-label">كلمة سر المزامنة (12 حرف على الأقل) *</label><input id="snNew" type="password" class="form-control mb-2" minlength="12" autocomplete="new-password"><label class="form-label">تأكيد كلمة السر *</label><input id="snNew2" type="password" class="form-control">`, async () => {
-    const a = $('#snNew').value, b = $('#snNew2').value; if (a.length < 12) throw new Error('كلمة السر 12 حرف على الأقل'); if (a !== b) throw new Error('التأكيد غير مطابق');
-    await Sync.initServer(a); await Sync.push(DB, ME.name);
-    toast('تم تفعيل المزامنة — البيانات محفوظة على الخادم'); log('update', 'تفعيل المزامنة مع Supabase'); save(); render();
-  }, 'تفعيل', 'btn-primary'));
-  $$('[data-synclink]').forEach(b => b.onclick = () => modal('ربط هذا الجهاز بخادم موجود', `<div class="alert alert-info small"><i class="bi bi-info-circle"></i> البيانات الحالية في هذا الجهاز هتتبدل بالبيانات اللي على الخادم.</div><label class="form-label">كلمة سر المزامنة *</label><input id="snSec" type="password" class="form-control">`, async () => {
-    const s = $('#snSec').value; if (!s) throw new Error('اكتب كلمة السر');
-    const row = await Sync.connectExisting(s);
-    if (row && row.data && Object.keys(row.data).length) { DB = row.data; save(); }
-    toast('تم ربط الجهاز — البيانات متزامنة'); render();
-  }, 'ربط', 'btn-primary'));
-  $$('[data-syncpull]').forEach(b => b.onclick = async () => { try { const r = await Sync.pull(); if (r.data && Object.keys(r.data).length) { DB = r.data; save(); } Sync.setConflictResolved(); toast('تم التحديث'); render(); } catch (e) { toast('تعذر التحديث: ' + e.message, 'danger'); } });
-  $$('[data-syncpush]').forEach(b => b.onclick = async () => { try { await Sync.push(DB, ME.name); toast('تم الرفع'); render(); } catch (e) { toast('تعذر الرفع: ' + e.message, 'danger'); } });
-  $$('[data-syncrot]').forEach(b => b.onclick = () => modal('تغيير كلمة سر المزامنة', `<div class="alert alert-warning small">بعد التغيير، لازم تدخل كلمة السر الجديدة على باقي الأجهزة.</div><label class="form-label">كلمة السر الحالية *</label><input id="roOld" type="password" class="form-control mb-2"><label class="form-label">كلمة السر الجديدة (12 حرف على الأقل) *</label><input id="roNew" type="password" class="form-control mb-2"><label class="form-label">التأكيد *</label><input id="roNew2" type="password" class="form-control">`, async () => {
-    const o = $('#roOld').value, n = $('#roNew').value; if (n.length < 12) throw new Error('كلمة السر 12 حرف على الأقل'); if (n !== $('#roNew2').value) throw new Error('التأكيد غير مطابق');
-    await Sync.rotate(o, n); toast('تم تغيير كلمة سر المزامنة'); render();
-  }, 'تغيير', 'btn-warning'));
-  $$('[data-syncoff]').forEach(b => b.onclick = () => modal('فصل هذا الجهاز', '<p>الجهاز ده هيتوقف عن إرسال واستقبال البيانات من الخادم. البيانات اللي على الخادم هتفضل زي ما هي.</p>', () => { Sync.forget(); toast('تم فصل الجهاز'); render(); }, 'فصل', 'btn-danger'));
-  $$('#syncBadge').forEach(b => b.onclick = () => { if (Sync.state === 'conflict') b.click(); render(); });
+  $$('[data-syncnow]').forEach(b => b.onclick = async () => { b.disabled = true; await Sync.poll(); if (Sync.dirty) await Sync.push(); toast(Sync.state === 'online' ? 'تمت المزامنة' : (Sync.lastError || 'تعذّرت المزامنة'), Sync.state === 'online' ? undefined : 'warning'); render(); });
+  $$('[data-syncinit]').forEach(b => b.onclick = () => modal('رفع البيانات لخادم جديد', '<p>ده بيتعمل مرة واحدة بس، لما الخادم يكون فاضي. بعد كده أي حد بيدخل بحسابه هيتربط لوحده.</p>', async () => {
+    try { await Sync.initServer(); } catch (e) { throw new Error(String(e.message).includes('already') ? 'الخادم فيه بيانات بالفعل — اعمل خروج وادخل تاني وانت متصل بالإنترنت' : 'تعذّر الرفع: ' + e.message); }
+    toast('تم رفع البيانات — الخادم جاهز'); render();
+  }, 'رفع', 'btn-primary'));
+  const bd = $('#syncBadge'); if (bd) bd.onclick = () => { if (ME.role === 'admin') { const a = document.createElement('a'); a.dataset.go = 'users'; document.body.appendChild(a); a.click(); a.remove(); } else toast(Sync.lastError || 'البيانات محفوظة على الخادم'); };
 }
-
-// حقن كارت الإعدادات في صفحة الموظفين، والمؤشر في التوب بار
 { const vu = VIEWS.users, au = AFTER.users; VIEWS.users = () => syncCard() + vu(); AFTER.users = () => { au && au(); syncBind(); }; }
-(() => { const origAfter = window.render; if (!origAfter) return; const oldRender = render; render = function () { oldRender.apply(this, arguments); const bell = $('#bellBtn'); if (bell && !$('#syncBadge')) bell.insertAdjacentHTML('beforebegin', syncBadge()); syncBind(); }; })();
-
-// Repaint badge when state changes
-Sync.on(() => { const b = $('#syncBadge'); if (b) b.outerHTML = syncBadge(); syncBind(); });
-
-// بعد تسجيل الدخول: اسحب التحديثات
-(() => { const origSet = setSession; setSession = function (u) { origSet(u); if (u) setTimeout(syncBoot, 200); }; })();
-
-window.Sync = Sync;  // for debugging and tests
-
-window.DB = DB;  // for debugging
+(() => { const r0 = render; render = function () { r0.apply(this, arguments); const bell = $('#bellBtn'); if (bell && !$('#syncBadge')) bell.insertAdjacentHTML('beforebegin', syncBadge()); syncBind(); }; })();
+Sync.on(() => { const b = $('#syncBadge'); if (b) { b.outerHTML = syncBadge(); syncBind(); } });
 
 // =====================================================================
 //  التطبيق على الموبايل (PWA): زرار التثبيت + تنبيه التحديث
