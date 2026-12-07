@@ -19080,6 +19080,10 @@ const Sync = (() => {
     if (r.error === 'bad') return { error: 'اسم المستخدم أو كلمة المرور غير صحيحة' };
     if (r.error === 'inactive') return { error: 'هذا الحساب غير مفعّل. تواصل مع مدير النظام.' };
     if (!r.token) return null;
+    return adopt(r);
+  }
+  // بعد ما الخادم يفتح جلسة (بكلمة المرور أو بالبصمة): ناخد التوكن والبيانات
+  async function adopt(r) {
     await baseReady;
     const S = r.data, keepLocal = dirty && base;                                                  // تعديلات اتعملت على الجهاز ده من غير نت قبل كده
     const nt = [], M = keepLocal ? syMerge(base, DB, S, '', nt) : S; if (keepLocal) syRehome(M, base, nt);
@@ -19135,7 +19139,7 @@ const Sync = (() => {
   setInterval(() => { if (!document.hidden) poll(); }, SY_POLL_MS);
 
   return {
-    rpc, fn, call, login, logout, initServer, push, poll, markDirty, uploadFile, fetchFile, mergeIn,
+    rpc, fn, call, login, adopt, logout, initServer, push, poll, markDirty, uploadFile, fetchFile, mergeIn,
     on: f => { listeners.push(f); },
     get state() { return state; }, get version() { return version; }, get connected() { return !!cred; },
     get dirty() { return dirty; }, get last() { return last; }, get lastError() { return lastErr; }
@@ -19569,6 +19573,149 @@ async function forgotForm() {
   VIEWS.dashboard = () => { const me = ME && DB.users.find(u => u.id === ME.id); const driveOn = (() => { try { return localStorage.getItem('madad-drive-on') === '1'; } catch (e) { return false; } })(); const nag = me && me.role === 'admin' && !rcLeft(me) && !driveOn && Sync.connected ? `<div class="alert alert-info d-flex align-items-center flex-wrap gap-2 mb-3"><i class="bi bi-life-preserver fs-5"></i><div class="me-auto">لو نسيت كلمة المرور: اربط <b>Google Drive</b> (الاسترجاع بيبقى بالجيميل)، أو اعمل <b>رموز استرجاع</b>.</div><button class="btn btn-sm btn-primary" data-rcnow>اعملها دلوقتي</button></div>` : ''; return nag + vd(); };
   AFTER.dashboard = () => { ad && ad(); $$('[data-rcnow]').forEach(b => b.onclick = recoveryCodesForm); };
 }
+
+// =====================================================================
+//  الدخول بـ Face ID / البصمة (Passkeys)
+//  - التفعيل: بعد الدخول بكلمة المرور، أو من «حسابي» ← الدخول بالبصمة
+//  - المفتاح الخاص جوه شريحة الأمان في الموبايل؛ الخادم (Edge Function: passkey) عنده المفتاح العام بس
+//  - كلمة المرور مش بتتخزن على الجهاز، وبتفضل شغالة كطريقة بديلة
+// =====================================================================
+const PK_FLAG = 'madad-pk', PK_NO = 'madad-pk-no';
+const pkB64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const pkUnb64 = s => { s = String(s).replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return Uint8Array.from(atob(s), c => c.charCodeAt(0)); };
+const pkLS = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) { } } };
+const pkIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const pkName = () => pkIOS() ? 'Face ID' : 'البصمة';
+const pkBy = () => pkIOS() ? 'بـ Face ID' : 'بالبصمة';
+const pkIcon = () => pkIOS() ? 'bi-person-bounding-box' : 'bi-fingerprint';
+async function pkAvailable() {
+  try { return !!(window.PublicKeyCredential && PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch (e) { return false; }
+}
+function pkLabel() {
+  const ua = navigator.userAgent, d = isoDate(today());
+  const dev = pkIOS() ? (/iPad/.test(ua) ? 'آيباد' : 'آيفون') : /Android/.test(ua) ? 'أندرويد' : /Mac/.test(ua) ? 'ماك' : /Windows/.test(ua) ? 'ويندوز' : 'جهاز';
+  const where = /CriOS|Chrome/.test(ua) && !/Edg/.test(ua) ? 'Chrome' : /Edg/.test(ua) ? 'Edge' : /Safari/.test(ua) ? 'Safari' : '';
+  const app = (matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone ? 'التطبيق' : where;
+  return `${dev}${app ? ' — ' + app : ''} (${d})`;
+}
+async function pkPost(body) {
+  let r; try { r = await fetch(`${SUPA_URL}/functions/v1/passkey`, { method: 'POST', headers: { apikey: SUPA_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); }
+  catch (e) { throw new Error('مفيش اتصال بالإنترنت'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
+const pkErr = e => e && e.name === 'NotAllowedError' ? 'اتلغى أو انتهى الوقت' : e && e.name === 'InvalidStateError' ? 'الجهاز ده متفعّل قبل كده' : e && e.name === 'SecurityError' ? 'الدخول بالبصمة شغال من موقع البرنامج الأصلي بس' : (e && e.message) || String(e);
+
+// تفعيل على الجهاز الحالي
+async function pkRegister() {
+  if (!Sync.connected) throw new Error('لازم تكون متصل بالخادم');
+  if (!await pkAvailable()) throw new Error(`الجهاز ده مفيهوش ${pkName()} أو قفل شاشة`);
+  const o = await Sync.fn('passkey', { action: 'reg_begin' });
+  let c;
+  try {
+    c = await navigator.credentials.create({ publicKey: {
+      challenge: pkUnb64(o.challenge), rp: { id: o.rpId, name: 'مداد' },
+      user: { id: pkUnb64(o.user.id), name: o.user.name, displayName: o.user.displayName },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+      attestation: 'none', timeout: 90000, excludeCredentials: (o.exclude || []).map(id => ({ type: 'public-key', id: pkUnb64(id) })),
+    } });
+  } catch (e) { throw new Error(pkErr(e)); }
+  const rs = c.response;
+  if (!rs.getPublicKey) throw new Error('المتصفح ده قديم — حدّثه وجرّب تاني');
+  await Sync.fn('passkey', { action: 'reg_finish', id: c.id, clientDataJSON: pkB64(rs.clientDataJSON), spki: pkB64(rs.getPublicKey()), alg: rs.getPublicKeyAlgorithm(), label: pkLabel() });
+  pkLS.set(PK_FLAG, '1'); pkLS.set(PK_NO, null);
+  log('user', `تفعيل الدخول ${pkBy()} على جهاز`); save();
+}
+
+// الدخول من صفحة الدخول
+async function pkLogin() {
+  const err = m => { const b = $('#loginErr'); if (b) { b.textContent = m; b.classList.remove('d-none'); } };
+  const btn = $('#pkLoginBtn'); if (btn) btn.disabled = true;
+  try {
+    const o = await pkPost({ action: 'auth_begin' });
+    let c;
+    try { c = await navigator.credentials.get({ publicKey: { challenge: pkUnb64(o.challenge), rpId: o.rpId, userVerification: 'required', timeout: 90000 } }); }
+    catch (e) { throw new Error(pkErr(e)); }
+    const rs = c.response;
+    const r = await pkPost({ action: 'auth_finish', id: c.id, clientDataJSON: pkB64(rs.clientDataJSON), authenticatorData: pkB64(rs.authenticatorData), signature: pkB64(rs.signature) });
+    await Sync.adopt(r);
+    const u = DB.users.find(x => x.username === r.username);
+    if (!u) throw new Error('الحساب مش موجود');
+    if (!u.active) throw new Error('هذا الحساب غير مفعّل. تواصل مع مدير النظام.');
+    lockOk('u:' + u.username); pkLS.set(PK_FLAG, '1');
+    setSession(u); log('login', `تسجيل دخول ${pkBy()}`); save();
+    const h = location.hash.slice(1); VIEW = TOP.includes(h) ? h : 'dashboard'; render();
+    if (u.mustChange) setTimeout(() => forcePwChange(u), 300);
+  } catch (e) { err(e.message); if (/مش متفعّل/.test(e.message)) pkLS.set(PK_FLAG, null); }
+  finally { if (btn && btn.isConnected) btn.disabled = false; }
+}
+
+// إدارة الأجهزة («حسابي» ← الدخول بالبصمة)
+async function pkManage() {
+  modal(pkIOS() ? 'الدخول بـ Face ID' : 'الدخول بالبصمة', `<div class="small text-muted mb-2">فعّل الدخول من غير كلمة مرور على الموبايل أو الكمبيوتر اللي بتستخدمه. الجهاز بيتأكد إنه أنت، وكلمة المرور مش بتتحفظ عليه.</div>
+    <button type="button" class="btn btn-primary w-100 mb-3" id="pkAdd"><i class="bi ${pkIcon()}"></i> تفعيل على الجهاز ده</button>
+    <div id="pkList" class="small text-muted">جاري التحميل…</div>`, null);
+  $('#modal [data-ok]')?.remove();
+  const load = async () => {
+    let j; try { j = await Sync.fn('passkey', { action: 'list' }); } catch (e) { $('#pkList').innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; return; }
+    const it = j.items || [];
+    $('#pkList').innerHTML = !it.length ? 'مفيش أجهزة متفعّلة لسه.' : `<div class="fw-semibold text-dark mb-1">الأجهزة المتفعّلة</div>` + it.map(x => `<div class="d-flex align-items-center border rounded p-2 mb-1 gap-2">
+      <i class="bi bi-phone"></i><div class="me-auto"><div class="text-dark">${esc(x.label || 'جهاز')}${x.mine ? '' : ` — <b>${esc(x.name)}</b>`}</div>
+      <div>${x.last_used ? 'آخر دخول: ' + ltr(isoDate(new Date(x.last_used))) : 'لسه ماتستخدمش'}</div></div>
+      <button type="button" class="btn btn-sm btn-outline-danger" data-pkdel="${esc(x.cred_id)}">إلغاء</button></div>`).join('');
+    $$('[data-pkdel]').forEach(b => b.onclick = async () => {
+      if (!confirm('تلغي الدخول بالبصمة من الجهاز ده؟ هيدخل بكلمة المرور بعد كده.')) return;
+      try { await Sync.fn('passkey', { action: 'remove', id: b.dataset.pkdel }); log('user', 'إلغاء دخول بالبصمة من جهاز'); save(); toast('اتلغى'); load(); } catch (e) { $('#mErr').textContent = e.message; }
+    });
+  };
+  if (!await pkAvailable()) { $('#pkAdd').disabled = true; $('#pkAdd').insertAdjacentHTML('afterend', `<div class="small text-muted mb-3 mt-n2">الجهاز ده مفيهوش بصمة أو Face ID أو قفل شاشة.</div>`); }
+  $('#pkAdd').onclick = async () => {
+    $('#mErr').textContent = ''; $('#pkAdd').disabled = true;
+    try { await pkRegister(); toast(`اتفعّل الدخول ${pkBy()} على الجهاز ده ✓`); load(); } catch (e) { $('#mErr').textContent = e.message; }
+    finally { $('#pkAdd') && ($('#pkAdd').disabled = false); }
+  };
+  load();
+}
+
+// عرض التفعيل مرة بعد الدخول بكلمة المرور
+async function pkOffer() {
+  if (!Sync.connected || pkLS.get(PK_FLAG) || pkLS.get(PK_NO) || !await pkAvailable()) return;
+  if ($('#modal')?.innerHTML) return;                                   // فيه شاشة تانية مفتوحة (تغيير كلمة المرور مثلاً)
+  modal(`الدخول ${pkBy()}`, `<div class="text-center mb-2"><i class="bi ${pkIcon()}" style="font-size:3rem;color:#13294b"></i></div>
+    <p class="text-center mb-1">تحب تدخل المرة الجاية <b>${pkBy()}</b> من غير ما تكتب كلمة المرور؟</p>
+    <p class="small text-muted text-center mb-0">على الجهاز ده بس. تقدر تلغيه أي وقت من «حسابي».</p>`, async () => { await pkRegister(); toast(`اتفعّل ✓ — المرة الجاية دوس «دخول ${pkBy()}»`); }, 'تفعيل', 'btn-primary',
+    () => { const c = [...$$('#modal .btn-light')].pop(); if (c) { c.textContent = 'مش دلوقتي'; c.addEventListener('click', () => pkLS.set(PK_NO, '1')); } });
+}
+
+(() => {
+  // زرار في صفحة الدخول
+  const r0 = render;
+  render = function () {
+    r0.apply(this, arguments);
+    const f = $('#loginForm'); if (!f || $('#pkLoginBtn')) return;
+    pkAvailable().then(ok => {
+      if (!ok || !$('#loginForm') || $('#pkLoginBtn')) return;
+      const on = !!pkLS.get(PK_FLAG);
+      $('.btn-login').insertAdjacentHTML('afterend', `<button type="button" class="btn ${on ? 'btn-login' : 'btn-new'} mt-2 w-100" id="pkLoginBtn" style="${on ? 'background:#c49a50;border-color:#c49a50' : ''}"><i class="bi ${pkIcon()}"></i> دخول ${pkBy()}</button>`);
+      $('#pkLoginBtn').onclick = pkLogin;
+    });
+  };
+  // بعد الدخول بكلمة المرور من صفحة الدخول → اعرض التفعيل
+  const ss = setSession;
+  setSession = function (u) { const fromLogin = !!(u && $('#loginForm')); ss.apply(this, arguments); if (fromLogin) setTimeout(pkOffer, 1500); };
+  // «حسابي»: زرار إدارة الأجهزة
+  const a0 = accountForm;
+  accountForm = function () {
+    a0.apply(this, arguments);
+    const body = $('#modal .card-body'); if (!body || $('#aPk')) return;
+    $('#mErr').insertAdjacentHTML('beforebegin', `<div class="border-top mt-3 pt-3"><div class="fw-semibold mb-1"><i class="bi ${pkIcon()} text-gold"></i> الدخول ${pkBy()}</div>
+      <div class="small text-muted mb-2">${pkLS.get(PK_FLAG) ? 'متفعّل على الجهاز ده.' : 'ادخل من غير كلمة مرور على موبايلك.'}</div>
+      <button type="button" class="btn btn-sm btn-outline-primary" id="aPk"><i class="bi bi-phone"></i> إدارة الأجهزة</button></div>`);
+    $('#aPk').onclick = () => { $('#modal').innerHTML = ''; pkManage(); };
+  };
+})();
 
 // =====================================================================
 //  التطبيق على الموبايل (PWA): زرار التثبيت + تنبيه التحديث
