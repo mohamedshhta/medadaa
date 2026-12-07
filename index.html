@@ -18678,7 +18678,11 @@ function migrateV17(db) {
 //  (البيانات متخزنة في المتصفح بس — النسخة هي الحماية الوحيدة من ضياعها)
 // =====================================================================
 const BK_DAYS = 7;
-const bkAge = () => DB.lastBackup ? Math.floor((Date.now() - new Date(DB.lastBackup).getTime()) / 864e5) : null;
+const bkAge = () => {   // أحدث نسخة: على الجهاز أو على Google Drive
+  let t = DB.lastBackup ? new Date(DB.lastBackup).getTime() : 0;
+  try { const d = localStorage.getItem('madad-drive-last'); if (d) t = Math.max(t, new Date(d).getTime()); } catch (e) { }
+  return t ? Math.floor((Date.now() - t) / 864e5) : null;
+};
 const bkDue = () => { const a = bkAge(); return a === null || a >= BK_DAYS; };
 const blobToB64 = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = rej; r.readAsDataURL(b); });
 const b64ToBlob = (s, type) => { const bin = atob(s), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], { type: type || 'application/octet-stream' }); };
@@ -18730,7 +18734,7 @@ function bkCard() {
   if (ME.role !== 'admin') return '';
   const a = bkAge();
   return `<div class="card mb-3 ${bkDue() ? 'border-warning' : ''}"><div class="card-header d-flex align-items-center gap-2"><i class="bi bi-cloud-arrow-down text-gold"></i> النسخ الاحتياطي</div><div class="card-body d-flex flex-wrap align-items-center gap-2">
-    <div class="me-auto small">${a === null ? '<span class="text-danger fw-semibold">لم يتم عمل أي نسخة احتياطية حتى الآن</span>' : `آخر نسخة: <b>${ltr(DB.lastBackup.slice(0, 10))}</b> (${a === 0 ? 'النهارده' : `من ${a} يوم`})`}<div class="text-muted">البيانات متخزنة في المتصفح ده بس — احفظ النسخة على فلاشة أو Google Drive. وتنقل بيها البيانات لجهاز تاني.</div></div>
+    <div class="me-auto small">${a === null ? '<span class="text-danger fw-semibold">لم يتم عمل أي نسخة احتياطية حتى الآن</span>' : `آخر نسخة (جهاز أو Drive): <b>${a === 0 ? 'النهارده' : `من ${a} يوم`}</b>`}<div class="text-muted">ملف بكل البيانات والمرفقات على جهازك — احتياط إضافي فوق الخادم وGoogle Drive، وبيه ترجّع أي نسخة قديمة.</div></div>
     <button class="btn btn-gold" data-bkexp><i class="bi bi-download"></i> تنزيل نسخة احتياطية</button><button class="btn btn-outline-danger" data-bkres><i class="bi bi-upload"></i> استرجاع نسخة</button></div></div>`;
 }
 function bkBanner() {
@@ -18949,13 +18953,24 @@ const Sync = (() => {
     const r = await fetch(u.startsWith('http') ? u : SUPA_URL + '/storage/v1' + u); return r.ok ? r.blob() : null;
   }
 
+  // دوال الخادم (Edge Functions) — بتاخد نفس جلسة الدخول
+  async function fn(name, body) {
+    if (!cred) throw new Error('الجهاز مش متصل بالخادم');
+    let r; try { r = await fetch(`${SUPA_URL}/functions/v1/${name}`, { method: 'POST', headers: { apikey: SUPA_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, token: cred }) }); }
+    catch (e) { throw new Error('مفيش اتصال بالإنترنت'); }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+    return j;
+  }
+  const call = (name, extra) => rpc(name, { p_secret: cred, ...(extra || {}) });
+
   addEventListener('online', () => { if (cred) { setState('online', ''); poll(); } });
   addEventListener('offline', () => { if (cred) setState('offline', 'مفيش اتصال بالإنترنت — الشغل بيتحفظ على الجهاز'); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
   setInterval(() => { if (!document.hidden) poll(); }, SY_POLL_MS);
 
   return {
-    rpc, login, logout, initServer, push, poll, markDirty, uploadFile, fetchFile, mergeIn,
+    rpc, fn, call, login, logout, initServer, push, poll, markDirty, uploadFile, fetchFile, mergeIn,
     on: f => { listeners.push(f); },
     get state() { return state; }, get version() { return version; }, get connected() { return !!cred; },
     get dirty() { return dirty; }, get last() { return last; }, get lastError() { return lastErr; }
@@ -19013,6 +19028,123 @@ function syncBind() {
 { const vu = VIEWS.users, au = AFTER.users; VIEWS.users = () => syncCard() + vu(); AFTER.users = () => { au && au(); syncBind(); }; }
 (() => { const r0 = render; render = function () { r0.apply(this, arguments); const bell = $('#bellBtn'); if (bell && !$('#syncBadge')) bell.insertAdjacentHTML('beforebegin', syncBadge()); syncBind(); }; })();
 Sync.on(() => { const b = $('#syncBadge'); if (b) { b.outerHTML = syncBadge(); syncBind(); } });
+
+// =====================================================================
+//  النسخ الاحتياطي الأسبوعي على Google Drive (بيشتغل على الخادم كل جمعة 3 الفجر)
+//  هنا: الإعداد، الربط بحساب جوجل، الحالة، ونسخة يدوية
+// =====================================================================
+const DRV_SCOPES = 'openid email https://www.googleapis.com/auth/drive.file';
+const DRV_STATE = 'madad-drive-state', DRV_CODE = 'madad-drive-code';
+const drvRedirect = () => location.origin + location.pathname;
+let DRV = null, DRV_LOADING = false;
+
+async function drvLoad(force) {
+  if (!Sync.connected || DRV_LOADING) return; if (DRV && !force) return;
+  DRV_LOADING = true;
+  try { DRV = await Sync.call('app_drive_status'); try { DRV.last_ok ? localStorage.setItem('madad-drive-last', DRV.last_ok) : localStorage.removeItem('madad-drive-last'); } catch (e) { } } catch (e) { DRV = { error: e.message }; }
+  DRV_LOADING = false;
+  if (ME && (VIEW === 'users' || VIEW === 'dashboard') && !document.querySelector('#modal > *')) render();
+}
+const drvWhen = t => t ? new Date(t).toLocaleString('ar-EG', { weekday: 'long', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }) : '—';
+
+function driveCard() {
+  if (ME.role !== 'admin') return '';
+  const head = (badge) => `<div class="card mb-3"><div class="card-header d-flex align-items-center gap-2"><i class="bi bi-google text-primary"></i> النسخ الاحتياطي الأسبوعي على Google Drive ${badge || ''}</div><div class="card-body small">`;
+  if (!Sync.connected) return head('<span class="badge bg-secondary ms-auto">مش متاح</span>') + 'لازم الجهاز يكون متصل بالخادم الأول (شوف كارت "الحفظ على الخادم").</div></div>';
+  if (!DRV) { setTimeout(drvLoad, 0); return head() + '<span class="text-muted">جاري التحميل…</span></div></div>'; }
+  if (DRV.error) return head() + `<span class="text-danger">${esc(DRV.error)}</span> <button class="btn btn-sm btn-link" data-drvreload>إعادة المحاولة</button></div></div>`;
+  if (!DRV.client_id || !DRV.has_secret) return head('<span class="badge bg-warning text-dark ms-auto">محتاج إعداد</span>') + `
+    <p class="mb-2">الخطوة دي مرة واحدة: اعمل مشروع على Google Cloud (الخطوات عندك في الشات)، وانسخ منه المفتاحين هنا.</p>
+    <label class="form-label mb-1">Authorized redirect URI — انسخه وحطه في Google Cloud</label>
+    <div class="input-group input-group-sm mb-3"><input class="form-control ltr-cell" id="drvUri" readonly value="${esc(drvRedirect())}"><button class="btn btn-outline-secondary" data-drvcopy><i class="bi bi-clipboard"></i> نسخ</button></div>
+    <label class="form-label mb-1">Client ID *</label><input id="drvId" class="form-control form-control-sm ltr-cell mb-2" placeholder="1234-abc.apps.googleusercontent.com" value="${esc(DRV.client_id || '')}" autocomplete="off">
+    <label class="form-label mb-1">Client secret *</label><input id="drvSec" type="password" class="form-control form-control-sm ltr-cell mb-1" placeholder="GOCSPX-…" autocomplete="off">
+    <div class="text-muted mb-2">الـ secret بيتحفظ على الخادم بس، ومش بيرجع للمتصفح تاني.</div>
+    <button class="btn btn-sm btn-primary" data-drvcfg><i class="bi bi-save"></i> حفظ</button></div></div>`;
+  if (!DRV.connected) return head('<span class="badge bg-warning text-dark ms-auto">مش مربوط</span>') + `
+    <p class="mb-2">اربط حساب جوجل اللي عاوز النسخ تتحفظ عليه. هتفتح صفحة جوجل، اختار الحساب ووافق. البرنامج هيعمل فولدر اسمه <b>«مداد - نسخ احتياطية»</b>، وتقدر تنقله لأي مكان في Drive.</p>
+    ${DRV.last_error ? `<div class="text-danger mb-2">${esc(DRV.last_error)}</div>` : ''}
+    <button class="btn btn-sm btn-primary" data-drvconnect><i class="bi bi-google"></i> ربط Google Drive</button>
+    <button class="btn btn-sm btn-link" data-drvedit>تعديل Client ID / secret</button></div></div>`;
+  const okAge = DRV.last_ok ? (Date.now() - new Date(DRV.last_ok)) / 864e5 : null;
+  const badge = DRV.last_error && !DRV.last_error.startsWith('فاضل') ? '<span class="badge bg-danger ms-auto">آخر محاولة فشلت</span>' : okAge === null ? '<span class="badge bg-info ms-auto">مربوط — مستني أول نسخة</span>' : okAge > 8 ? '<span class="badge bg-warning text-dark ms-auto">آخر نسخة قديمة</span>' : '<span class="badge bg-success ms-auto">شغال</span>';
+  return head(badge) + `
+    <div class="row g-2 mb-2">
+      <div class="col-md-6"><i class="bi bi-person-circle"></i> الحساب: <b class="ltr-cell">${esc(DRV.email || '—')}</b></div>
+      <div class="col-md-6"><i class="bi bi-folder2-open"></i> الفولدر: ${DRV.folder_id ? `<a href="https://drive.google.com/drive/folders/${encodeURIComponent(DRV.folder_id)}" target="_blank" rel="noopener">مداد - نسخ احتياطية</a>` : '—'}</div>
+      <div class="col-md-6"><i class="bi bi-check2-circle"></i> آخر نسخة: <b>${drvWhen(DRV.last_ok)}</b>${DRV.last_size ? ` <span class="text-muted">(${fmtN(Math.round(DRV.last_size / 1024))} KB)</span>` : ''}</div>
+      <div class="col-md-6"><i class="bi bi-calendar-week"></i> التلقائي: كل <b>جمعة 3 الفجر</b> · بيحتفظ بآخر ${DRV.keep || 12} نسخة</div>
+      <div class="col-md-6"><i class="bi bi-paperclip"></i> المرفقات على Drive: <b>${fmtN(DRV.files_backed || 0)}</b> من ${fmtN(DRV.files_total || 0)}</div>
+    </div>
+    ${DRV.last_error ? `<div class="${DRV.last_error.startsWith('فاضل') ? 'text-muted' : 'text-danger'} mb-2"><i class="bi bi-info-circle"></i> ${esc(DRV.last_error)}</div>` : ''}
+    <button class="btn btn-sm btn-gold" data-drvrun><i class="bi bi-cloud-upload"></i> اعمل نسخة دلوقتي</button>
+    <button class="btn btn-sm btn-outline-secondary" data-drvconnect><i class="bi bi-arrow-repeat"></i> غيّر حساب جوجل</button>
+    <button class="btn btn-sm btn-outline-danger" data-drvoff><i class="bi bi-x-circle"></i> فصل</button>
+    <div class="text-muted mt-2">علشان ترجّع نسخة: نزّل ملف <span class="ltr-cell">madad-backup-….json</span> من الفولدر، وبعدين "استرجاع نسخة" في كارت النسخ الاحتياطي تحت.</div>
+    </div></div>`;
+}
+
+function drvConnect() {
+  if (!DRV || !DRV.client_id) return toast('حط Client ID الأول', 'danger');
+  const st = hex(crypto.getRandomValues(new Uint8Array(16)));
+  try { sessionStorage.setItem(DRV_STATE, st); } catch (e) { }
+  const q = new URLSearchParams({ client_id: DRV.client_id, redirect_uri: drvRedirect(), response_type: 'code', scope: DRV_SCOPES, access_type: 'offline', prompt: 'consent select_account', include_granted_scopes: 'true', state: st });
+  location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + q;
+}
+
+// رجوع من صفحة جوجل: ?code=…&state=…
+function drvCatchRedirect() {
+  const p = new URLSearchParams(location.search); if (!p.has('state') || !(p.has('code') || p.has('error'))) return;
+  let ok = false; try { ok = p.get('state') === sessionStorage.getItem(DRV_STATE); sessionStorage.removeItem(DRV_STATE); } catch (e) { }
+  history.replaceState(null, '', location.pathname + location.hash);
+  if (!ok) return;
+  if (p.get('error')) { try { sessionStorage.setItem(DRV_CODE, JSON.stringify({ error: p.get('error') })); } catch (e) { } return; }
+  try { sessionStorage.setItem(DRV_CODE, JSON.stringify({ code: p.get('code'), at: Date.now() })); } catch (e) { }
+}
+async function drvFinishConnect() {
+  let x = null; try { x = JSON.parse(sessionStorage.getItem(DRV_CODE) || 'null'); } catch (e) { }
+  if (!x || !ME || ME.role !== 'admin' || !Sync.connected) return;
+  try { sessionStorage.removeItem(DRV_CODE); } catch (e) { }
+  if (x.error) return toast(x.error === 'access_denied' ? 'اتلغى الربط من صفحة جوجل' : 'جوجل رجّع خطأ: ' + x.error, 'warning');
+  if (Date.now() - x.at > 9 * 60000) return toast('كود جوجل انتهى — دوس "ربط Google Drive" تاني', 'warning');
+  toast('جاري ربط Google Drive…');
+  try {
+    const r = await Sync.fn('drive-backup', { action: 'connect', code: x.code, redirect_uri: drvRedirect() });
+    log('update', `ربط Google Drive (${r.email || ''})`); save();
+    toast('تم ربط Google Drive' + (r.email ? ' — ' + r.email : '') + '. بعمل أول نسخة…');
+    DRV = null; VIEW = 'users'; render();
+    try { await Sync.fn('drive-backup', { action: 'run' }); toast('تمت أول نسخة على Google Drive'); } catch (e) { toast('الربط تم، بس أول نسخة فشلت: ' + e.message, 'warning'); }
+    DRV = null; drvLoad(true);
+  } catch (e) { toast('فشل الربط: ' + e.message, 'danger'); DRV = null; drvLoad(true); }
+}
+
+function driveBind() {
+  $$('[data-drvreload]').forEach(b => b.onclick = () => { DRV = null; drvLoad(true); });
+  $$('[data-drvcopy]').forEach(b => b.onclick = () => { navigator.clipboard?.writeText($('#drvUri').value).then(() => toast('اتنسخ')).catch(() => { $('#drvUri').select(); }); });
+  $$('[data-drvedit]').forEach(b => b.onclick = () => { DRV = { ...DRV, has_secret: false }; render(); });
+  $$('[data-drvcfg]').forEach(b => b.onclick = async () => {
+    const id = $('#drvId').value.trim(), sec = $('#drvSec').value.trim();
+    if (!id || !sec) return toast('اكتب Client ID و Client secret', 'danger');
+    b.disabled = true;
+    try { await Sync.fn('drive-backup', { action: 'config', client_id: id, client_secret: sec }); log('update', 'إعداد Google Drive'); save(); toast('اتحفظ — دلوقتي دوس "ربط Google Drive"'); DRV = null; drvLoad(true); }
+    catch (e) { toast(e.message, 'danger'); b.disabled = false; }
+  });
+  $$('[data-drvconnect]').forEach(b => b.onclick = drvConnect);
+  $$('[data-drvrun]').forEach(b => b.onclick = async () => {
+    b.disabled = true; b.innerHTML = '<span class="spinner-border spinner-border-sm"></span> بيعمل النسخة…';
+    try { const r = await Sync.fn('drive-backup', { action: 'run' }); log('update', 'نسخة احتياطية يدوية على Google Drive'); save(); toast(`تمت النسخة على Drive${r.files_copied ? ` · ${r.files_copied} مرفق جديد` : ''}${r.files_pending ? ` · فاضل ${r.files_pending} مرفق، دوس تاني` : ''}`); }
+    catch (e) { toast('فشلت النسخة: ' + e.message, 'danger'); }
+    DRV = null; drvLoad(true);
+  });
+  $$('[data-drvoff]').forEach(b => b.onclick = () => modal('فصل Google Drive', '<p>النسخ الأسبوعية هتقف. النسخ القديمة هتفضل في الفولدر على Drive زي ما هي.</p>', async () => {
+    await Sync.fn('drive-backup', { action: 'disconnect' }); log('update', 'فصل Google Drive'); save(); toast('اتفصل Google Drive'); DRV = null; drvLoad(true);
+  }, 'فصل', 'btn-danger'));
+}
+
+drvCatchRedirect();
+{ const vu = VIEWS.users, au = AFTER.users; VIEWS.users = () => { const h = vu(), sc = syncCard(); return sc && h.startsWith(sc) ? sc + driveCard() + h.slice(sc.length) : driveCard() + h; }; AFTER.users = () => { au && au(); driveBind(); }; }
+(() => { const ss = setSession; setSession = function (u) { ss(u); if (u) { setTimeout(drvFinishConnect, 900); if (u.role === 'admin') setTimeout(() => drvLoad(true), 2000); } if (!u) DRV = null; }; })();
+setTimeout(drvFinishConnect, 1500);
 
 // =====================================================================
 //  التطبيق على الموبايل (PWA): زرار التثبيت + تنبيه التحديث
