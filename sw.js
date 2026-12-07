@@ -4,7 +4,7 @@
 //  - أي نسخة جديدة بتتنزل في الخلفية، والبرنامج بيعرض "تحديث متاح"
 //  - طلبات Supabase (أي حاجة من دومين تاني) مش بتعدي على الكاش خالص
 // =====================================================================
-const V = 'madad-579d27b7220f';
+const V = 'madad-7d79cce05d73';
 const CORE = ['./index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable.png', './icon-180.png', './favicon-32.png'];
 
 self.addEventListener('install', e => {

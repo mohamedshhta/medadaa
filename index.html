@@ -18675,6 +18675,161 @@ function migrateV17(db) {
 }
 
 // =====================================================================
+//  كاتب ملفات Excel (.xlsx) صغير من غير مكتبات — بيشتغل في البرنامج وفي الخادم (Edge Function)
+//  madadXlsx([{ name, cols:[{h, w}], rows:[[...]] }]) → Uint8Array
+//  - اتجاه الشيت من اليمين للشمال · صف العناوين ثابت وعريض · فلتر على العناوين
+// =====================================================================
+globalThis.madadXlsx = (function () {
+  const enc = new TextEncoder();
+  const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  const crc32 = b => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  function zip(files) {                                    // ZIP بدون ضغط (store) — كفاية لـ Excel
+    const chunks = [], central = []; let off = 0;
+    const u16 = v => [v & 255, (v >>> 8) & 255], u32 = v => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+    for (const f of files) {
+      const name = enc.encode(f.name), data = typeof f.data === 'string' ? enc.encode(f.data) : f.data, crc = crc32(data);
+      const head = [...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0)];
+      chunks.push(new Uint8Array(head), name, data);
+      central.push(new Uint8Array([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(name.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(off)]), name);
+      off += head.length + name.length + data.length;
+    }
+    const csize = central.reduce((s, c) => s + c.length, 0);
+    const end = new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(csize), ...u32(off), ...u16(0)]);
+    const all = [...chunks, ...central, end], out = new Uint8Array(all.reduce((s, c) => s + c.length, 0)); let p = 0;
+    for (const c of all) { out.set(c, p); p += c.length; }
+    return out;
+  }
+  const x = s => String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const colName = i => { let s = ''; i++; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+  const safeName = (n, used) => { let s = String(n).replace(/[\[\]\*\?\/\\:]/g, ' ').slice(0, 31) || 'Sheet'; let k = 2, b = s; while (used.has(s)) s = (b.slice(0, 28) + ' ' + k++); used.add(s); return s; };
+  function cell(v, r, c, style) {
+    const ref = colName(c) + r;
+    if (v === null || v === undefined || v === '') return '';
+    if (typeof v === 'number' && isFinite(v)) return `<c r="${ref}"${style ? ` s="${style}"` : ''}><v>${v}</v></c>`;
+    if (typeof v === 'boolean') return `<c r="${ref}" t="inlineStr"${style ? ` s="${style}"` : ''}><is><t>${v ? 'نعم' : 'لا'}</t></is></c>`;
+    return `<c r="${ref}" t="inlineStr"${style ? ` s="${style}"` : ''}><is><t xml:space="preserve">${x(v)}</t></is></c>`;
+  }
+  function sheetXml(sh) {
+    const n = sh.cols.length, last = colName(Math.max(0, n - 1));
+    const cols = sh.cols.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${c.w || 16}" customWidth="1"/>`).join('');
+    const head = `<row r="1">${sh.cols.map((c, i) => cell(c.h, 1, i, 1)).join('')}</row>`;
+    const body = sh.rows.map((row, ri) => `<row r="${ri + 2}">${row.map((v, ci) => cell(v, ri + 2, ci, typeof v === 'number' && sh.cols[ci] && sh.cols[ci].money ? 2 : 0)).join('')}</row>`).join('');
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetViews><sheetView rightToLeft="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="18"/><cols>${cols}</cols><sheetData>${head}${body}</sheetData>${sh.rows.length && n ? `<autoFilter ref="A1:${last}${sh.rows.length + 1}"/>` : ''}</worksheet>`;
+  }
+  return function build(sheets, meta) {
+    const used = new Set(); sheets = sheets.map(s => ({ ...s, name: safeName(s.name, used) }));
+    const files = [
+      { name: '[Content_Types].xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>${sheets.map((s, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>` },
+      { name: '_rels/.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>` },
+      { name: 'docProps/core.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${x((meta && meta.title) || 'مداد')}</dc:title><dc:creator>مداد</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">${new Date().toISOString().slice(0, 19)}Z</dcterms:created></cp:coreProperties>` },
+      { name: 'xl/workbook.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets>${sheets.map((s, i) => `<sheet name="${x(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets>${sheets.some(s => s.rows.length) ? `<definedNames>${sheets.map((s, i) => s.rows.length && s.cols.length ? `<definedName name="_xlnm._FilterDatabase" localSheetId="${i}" hidden="1">'${x(s.name).replace(/'/g, "''")}'!$A$1:$${colName(s.cols.length - 1)}$${s.rows.length + 1}</definedName>` : '').join('')}</definedNames>` : ''}</workbook>` },
+      { name: 'xl/_rels/workbook.xml.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((s, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` },
+      { name: 'xl/styles.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.##"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Arial"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF13294B"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"><alignment readingOrder="2"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1" readingOrder="2"/></xf><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>` },
+      ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s) })),
+    ];
+    return zip(files);
+  };
+})();
+
+// =====================================================================
+//  تحويل بيانات مداد لجداول (تابات Excel) — نفس الكود في البرنامج وفي النسخة الأسبوعية على الخادم
+//  madadSheets(db) → [{ name, cols:[{h, w, money}], rows:[[...]] }]
+//  (من غير كلمات سر ولا أي بيانات دخول)
+// =====================================================================
+globalThis.madadSheets = function (db) {
+  const L = {
+    status: { active: 'نشط', suspended: 'موقوف', under_review: 'تحت المراجعة' },
+    marital: { single: 'أعزب / عزباء', married: 'متزوج / متزوجة', widowed: 'أرمل / أرملة', divorced: 'مطلق / مطلقة', abandoned: 'مهجورة' },
+    etype: { widow: 'أرملة', divorced: 'مطلقة', orphan: 'أيتام', elderly: 'مسن', chronic: 'مريض مزمن', disability: 'ذوي الهمم', low_income: 'دخل محدود', unemployed: 'بدون عمل', female_head: 'امرأة معيلة', debtor: 'غارمين', other: 'أخرى' },
+    econ: { destitute: 'معدم', very_poor: 'فقير جداً', poor: 'فقير', limited: 'محدود الدخل' },
+    rel: { son: 'ابن', daughter: 'ابنة', spouse: 'زوج / زوجة', father: 'أب', mother: 'أم', sibling: 'أخ / أخت', grandchild: 'حفيد / حفيدة', other: 'أخرى' },
+    pay: { cash: 'نقداً', bank: 'تحويل بنكي', wallet: 'محفظة إلكترونية', voucher: 'قسيمة شراء', instapay: 'إنستاباي', check: 'شيك', in_kind: 'عيني' },
+    dtype: { person: 'فرد', company: 'شركة / مؤسسة', group: 'مجموعة' },
+    dstatus: { completed: 'مكتملة', pending: 'معلقة (بانتظار موافقة)', cancelled: 'ملغاة' },
+    study: { draft: 'مسودة', review: 'قيد المراجعة', approved: 'معتمد', rejected: 'مرفوض' },
+    arch: { review: 'قيد المراجعة', rejected: 'مرفوضة' },
+    role: { volunteer: 'متطوع', admin: 'مدير النظام', cases: 'مسؤول الحالات', distribution: 'مسؤول التوزيع', programs: 'مسؤول الخدمات', donations: 'مسؤول التبرعات', reviewer: 'مسؤول المراجعة', viewer: 'مستخدم (عرض فقط)', treasury: 'الخزنة' },
+    gender: { male: 'ذكر', female: 'أنثى' },
+  };
+  const A = k => Array.isArray(db[k]) ? db[k] : [];
+  const lb = (m, v) => (v == null || v === '') ? '' : (m[v] || v);
+  const ser = id => String(id).padStart(6, '0');
+  const day = s => s ? String(s).slice(0, 10) : '';
+  const num = v => (v === '' || v == null || isNaN(+v)) ? '' : Math.round(+v * 100) / 100;
+  const progs = new Map(A('programs').map(p => [p.id, p])), bens = new Map(A('bens').map(b => [b.id, b])), donors = new Map(A('donors').map(d => [d.id, d])), users = new Map(A('users').map(u => [u.id, u]));
+  const pn = id => (progs.get(id) || {}).name || '';
+  const un = id => (users.get(id) || {}).name || '';
+  const done = A('dists').filter(d => d.status === 'completed');
+  const byBen = new Map(); done.forEach(d => { const r = byBen.get(d.ben) || { n: 0, amt: 0, last: '' }; r.n++; r.amt += +d.amount || 0; if (String(d.at) > r.last) r.last = String(d.at); byBen.set(d.ben, r); });
+  const byDonor = new Map(); A('donations').forEach(d => { const r = byDonor.get(d.donor) || { n: 0, cash: 0, kind: 0, last: '' }; r.n++; if (d.kind === 'in_kind') r.kind++; else r.cash += +d.amount || 0; if (String(d.date) > r.last) r.last = String(d.date); byDonor.set(d.donor, r); });
+  const dnum = d => `MD-${new Date(d.at).getFullYear()}-${ser(d.id)}`;
+  const donNum = d => `DN-${String(d.date || '').slice(0, 4)}-${ser(d.id)}`;
+  const age = birth => { if (!birth) return ''; const b = new Date(birth); if (isNaN(b)) return ''; const n = new Date(); let a = n.getFullYear() - b.getFullYear(); if (n < new Date(n.getFullYear(), b.getMonth(), b.getDate())) a--; return a >= 0 && a < 130 ? a : ''; };
+
+  const S = [];
+  const total = (arr, f) => arr.reduce((s, x) => s + (+f(x) || 0), 0);
+  S.push({
+    name: 'ملخص', cols: [{ h: 'البند', w: 34 }, { h: 'العدد / القيمة', w: 18, money: true }],
+    rows: [
+      ['تاريخ التصدير', new Date().toISOString().slice(0, 16).replace('T', ' ')],
+      ['الحالات المستفيدة (ملفات نشطة)', A('bens').filter(b => !b.archived).length],
+      ['ملفات في الأرشيف', A('bens').filter(b => b.archived).length],
+      ['إجمالي أفراد الأسر (عائل + معولين)', total(A('bens').filter(b => !b.archived), b => (b.members || []).length + 1)],
+      ['أبحاث الحالة', A('studies').length],
+      ['المتبرعين', A('donors').length],
+      ['التبرعات', A('donations').length],
+      ['إجمالي التبرعات النقدية (ج)', num(total(A('donations').filter(d => d.kind !== 'in_kind'), d => d.amount))],
+      ['عمليات الصرف المكتملة', done.length],
+      ['إجمالي قيمة الصرف (ج)', num(total(done, d => d.amount))],
+      ['الخدمات', A('programs').length],
+    ],
+  });
+  S.push({
+    name: 'المستفيدين',
+    cols: [{ h: 'كود الحالة', w: 16 }, { h: 'اسم العائل', w: 28 }, { h: 'الرقم القومي', w: 17 }, { h: 'الموبايل', w: 14 }, { h: 'موبايل 2', w: 14 }, { h: 'النوع', w: 8 }, { h: 'تاريخ الميلاد', w: 12 }, { h: 'السن', w: 7 },
+      { h: 'المحافظة', w: 12 }, { h: 'المركز', w: 12 }, { h: 'القرية / الحي', w: 14 }, { h: 'العنوان', w: 30 }, { h: 'الحالة الاجتماعية', w: 14 }, { h: 'نوع الاستحقاق', w: 22 }, { h: 'المستوى المادي', w: 12 }, { h: 'الدخل الشهري', w: 11, money: true },
+      { h: 'عدد أفراد الأسرة', w: 10 }, { h: 'حالة الملف', w: 12 }, { h: 'الأرشيف', w: 16 }, { h: 'تاريخ التسجيل', w: 12 }, { h: 'مرات الصرف', w: 10 }, { h: 'إجمالي المصروف (ج)', w: 14, money: true }, { h: 'آخر صرف', w: 12 }, { h: 'سبب الاستحقاق / ملاحظات', w: 34 }],
+    rows: A('bens').map(b => { const s = byBen.get(b.id) || { n: 0, amt: 0, last: '' }; return [b.code || '', b.name || '', b.nid || '', b.phone || '', b.phone2 || '', lb(L.gender, b.gender), day(b.birth), age(b.birth),
+      b.gov || '', b.center || '', b.village || '', b.address || '', lb(L.marital, b.marital), (b.etypes && b.etypes.length ? b.etypes : [b.etype]).filter(Boolean).map(e => lb(L.etype, e)).join('، '), lb(L.econ, b.econ), num(b.income),
+      (b.members || []).length + 1, lb(L.status, b.status), b.archived ? lb(L.arch, b.archived.status) + (b.provisional ? ' (تسجيل سريع)' : '') : '', day(b.registered), s.n, num(s.amt), day(s.last), [b.reason, b.social, b.notes].filter(Boolean).join(' — ')]; }),
+  });
+  const famRows = []; A('bens').forEach(b => {
+    famRows.push([b.code || '', b.name || '', 'العائل', b.name || '', b.nid || '', day(b.birth), age(b.birth), b.phone || '']);
+    (b.members || []).forEach(m => famRows.push([b.code || '', b.name || '', lb(L.rel, m.rel), m.name || '', m.nid || '', day(m.birth), m.birth ? age(m.birth) : (m.age || ''), m.phone1 || '']));
+  });
+  S.push({ name: 'أفراد الأسر', cols: [{ h: 'كود الأسرة', w: 16 }, { h: 'اسم العائل', w: 26 }, { h: 'الصفة', w: 12 }, { h: 'الاسم', w: 26 }, { h: 'الرقم القومي', w: 17 }, { h: 'تاريخ الميلاد', w: 12 }, { h: 'السن', w: 7 }, { h: 'الموبايل', w: 14 }], rows: famRows });
+  S.push({
+    name: 'المتبرعين', cols: [{ h: 'كود المتبرع', w: 11 }, { h: 'الاسم', w: 28 }, { h: 'النوع', w: 14 }, { h: 'الموبايل', w: 14 }, { h: 'الإيميل', w: 24 }, { h: 'العنوان', w: 26 }, { h: 'عدد التبرعات', w: 11 }, { h: 'إجمالي النقدي (ج)', w: 14, money: true }, { h: 'تبرعات عينية', w: 11 }, { h: 'آخر تبرع', w: 12 }, { h: 'تاريخ التسجيل', w: 12 }, { h: 'ملاحظات', w: 28 }],
+    rows: A('donors').map(d => { const s = byDonor.get(d.id) || { n: 0, cash: 0, kind: 0, last: '' }; return [d.code || d.id, d.name || '', lb(L.dtype, d.type), d.phone || '', d.email || '', d.address || '', s.n, num(s.cash), s.kind, day(s.last), day(d.created), d.notes || '']; }),
+  });
+  S.push({
+    name: 'التبرعات', cols: [{ h: 'رقم التبرع', w: 16 }, { h: 'التاريخ', w: 12 }, { h: 'المتبرع', w: 26 }, { h: 'النوع', w: 8 }, { h: 'المبلغ (ج)', w: 12, money: true }, { h: 'طريقة الدفع', w: 14 }, { h: 'الخدمات / التوزيع', w: 40 }, { h: 'الأصناف العينية', w: 30 }, { h: 'المستلم', w: 20 }, { h: 'ملاحظات', w: 26 }],
+    rows: A('donations').map(d => [donNum(d), day(d.date), (donors.get(d.donor) || {}).name || '', d.kind === 'in_kind' ? 'عيني' : 'نقدي', d.kind === 'in_kind' ? '' : num(d.amount), lb(L.pay, d.method),
+      (d.alloc || []).map(a => pn(a.prog) + (a.amount ? ` (${num(a.amount)})` : '')).join('، '), [d.ktype, d.items].filter(Boolean).join(': '), d.recv ? [d.recv.name, d.recv.phone].filter(Boolean).join(' — ') : '', d.notes || '']),
+  });
+  S.push({
+    name: 'الصرف', cols: [{ h: 'رقم العملية', w: 16 }, { h: 'التاريخ', w: 12 }, { h: 'كود الحالة', w: 16 }, { h: 'المستفيد', w: 26 }, { h: 'الرقم القومي', w: 17 }, { h: 'الخدمة', w: 22 }, { h: 'الكمية', w: 8 }, { h: 'الوحدة', w: 10 }, { h: 'القيمة (ج)', w: 12, money: true }, { h: 'البيان', w: 26 }, { h: 'الحالة', w: 14 }, { h: 'استثناء', w: 8 }, { h: 'أثناء المراجعة', w: 10 }, { h: 'بواسطة', w: 18 }, { h: 'الصارف', w: 16 }, { h: 'ملاحظات', w: 26 }],
+    rows: A('dists').slice().sort((a, b) => String(a.at) < String(b.at) ? -1 : 1).map(d => { const b = bens.get(d.ben) || {}, p = progs.get(d.prog) || {}; return [dnum(d), day(d.at), b.code || '', b.name || '', b.nid || '', p.name || '', num(d.qty), p.unit || '', num(d.amount),
+      d.item || (Array.isArray(d.lines) ? d.lines.map(l => `${l.name || ''}${l.qty ? ' × ' + l.qty : ''}`).join('، ') : ''), lb(L.dstatus, d.status), !!d.override, !!d.underReview, un(d.by), d.disp || '', [d.notes, d.overrideReason, d.cancelReason].filter(Boolean).join(' — ')]; }),
+  });
+  S.push({
+    name: 'أبحاث الحالة', cols: [{ h: 'رقم البحث', w: 10 }, { h: 'اسم العائل', w: 28 }, { h: 'الرقم القومي', w: 17 }, { h: 'الموبايل', w: 14 }, { h: 'الحالة', w: 14 }, { h: 'تسجيل سريع', w: 10 }, { h: 'كود الملف', w: 16 }, { h: 'تاريخ الإنشاء', w: 12 }, { h: 'آخر تحديث', w: 12 }, { h: 'الباحث', w: 18 }],
+    rows: A('studies').map(s => { const d = s.data || {}, b = bens.get(s.benId); return [s.id, d.name || '', d.nid || '', d.phone1 || '', lb(L.study, s.status), !!s.quick, b ? b.code : '', day(s.createdAt), day(s.updatedAt), un(s.createdBy)]; }),
+  });
+  if (A('tx').length) S.push({
+    name: 'الخزنة', cols: [{ h: 'رقم الحركة', w: 12 }, { h: 'التاريخ', w: 12 }, { h: 'النوع', w: 10 }, { h: 'المبلغ (ج)', w: 12, money: true }, { h: 'البيان', w: 30 }, { h: 'البند', w: 20 }, { h: 'الطرف', w: 20 }, { h: 'ملغاة', w: 8 }, { h: 'ملاحظات', w: 26 }],
+    rows: A('tx').map(t => ['TX-' + ser(t.id), day(t.date), t.type === 'in' ? 'إيداع' : 'سحب', num(t.amount), t.desc || '', pn(t.prog), t.party || '', !!t.cancelled, [t.notes, t.cancelReason].filter(Boolean).join(' — ')]),
+  });
+  S.push({
+    name: 'الخدمات', cols: [{ h: 'الخدمة', w: 26 }, { h: 'القسم', w: 12 }, { h: 'الوحدة', w: 10 }, { h: 'عمليات الصرف', w: 12 }, { h: 'إجمالي الكمية', w: 12 }, { h: 'إجمالي القيمة (ج)', w: 14, money: true }],
+    rows: A('programs').map(p => { const ds = done.filter(d => d.prog === p.id); return [p.name || '', p.section === 'vol' ? 'المتطوعين' : 'المستفيدين', p.unit || '', ds.length, num(total(ds, d => d.qty)), num(total(ds, d => d.amount))]; }),
+  });
+  S.push({ name: 'الموظفين', cols: [{ h: 'الاسم', w: 24 }, { h: 'اسم الدخول', w: 16 }, { h: 'الدور', w: 18 }, { h: 'الموبايل', w: 14 }, { h: 'مفعّل', w: 8 }], rows: A('users').filter(u => u.role !== 'volunteer').map(u => [u.name || '', u.username || '', lb(L.role, u.role), u.phone || '', u.active !== false]) });
+  return S;
+};
+
+// =====================================================================
 //  النسخ الاحتياطي: تصدير كل البيانات + الملفات في ملف واحد، واسترجاعها
 //  (البيانات متخزنة في المتصفح بس — النسخة هي الحماية الوحيدة من ضياعها)
 // =====================================================================
@@ -18735,15 +18890,24 @@ function bkCard() {
   if (ME.role !== 'admin') return '';
   const a = bkAge();
   return `<div class="card mb-3 ${bkDue() ? 'border-warning' : ''}"><div class="card-header d-flex align-items-center gap-2"><i class="bi bi-cloud-arrow-down text-gold"></i> النسخ الاحتياطي</div><div class="card-body d-flex flex-wrap align-items-center gap-2">
-    <div class="me-auto small">${a === null ? '<span class="text-danger fw-semibold">لم يتم عمل أي نسخة احتياطية حتى الآن</span>' : `آخر نسخة (جهاز أو Drive): <b>${a === 0 ? 'النهارده' : `من ${a} يوم`}</b>`}<div class="text-muted">ملف بكل البيانات والمرفقات على جهازك — احتياط إضافي فوق الخادم وGoogle Drive، وبيه ترجّع أي نسخة قديمة.</div></div>
-    <button class="btn btn-gold" data-bkexp><i class="bi bi-download"></i> تنزيل نسخة احتياطية</button><button class="btn btn-outline-danger" data-bkres><i class="bi bi-upload"></i> استرجاع نسخة</button></div></div>`;
+    <div class="me-auto small">${a === null ? '<span class="text-danger fw-semibold">لم يتم عمل أي نسخة احتياطية حتى الآن</span>' : `آخر نسخة (جهاز أو Drive): <b>${a === 0 ? 'النهارده' : `من ${a} يوم`}</b>`}<div class="text-muted">«نسخة احتياطية»: ملف بكل البيانات والمرفقات تقدر ترجّعه للبرنامج. «Excel»: ملف واحد فيه تاب لكل حاجة (المستفيدين، أفراد الأسر، المتبرعين، التبرعات، الصرف…) تفتحه وتطبعه.</div></div>
+    <button class="btn btn-gold" data-bkexp><i class="bi bi-download"></i> تنزيل نسخة احتياطية</button><button class="btn btn-success" data-xlsx><i class="bi bi-file-earmark-excel"></i> تنزيل Excel</button><button class="btn btn-outline-danger" data-bkres><i class="bi bi-upload"></i> استرجاع نسخة</button></div></div>`;
 }
 function bkBanner() {
   if (ME.role !== 'admin' || !bkDue()) return '';
   const a = bkAge();
   return `<div class="alert alert-warning d-flex align-items-center flex-wrap gap-2 mb-3"><i class="bi bi-exclamation-triangle-fill fs-5"></i><div class="me-auto">${a === null ? 'لم يتم عمل نسخة احتياطية للبيانات حتى الآن.' : `آخر نسخة احتياطية من ${a} يوم.`} لو المتصفح اتمسح أو الجهاز اتعطل البيانات هتضيع.</div><button class="btn btn-sm btn-gold" data-bkexp><i class="bi bi-download"></i> نزّل نسخة دلوقتي</button></div>`;
 }
-function bkBind() { $$('[data-bkexp]').forEach(b => b.onclick = backupExport); $$('[data-bkres]').forEach(b => b.onclick = backupRestore); }
+function excelExport() {
+  if (ME.role !== 'admin') return toast('تصدير Excel لمدير النظام بس', 'danger');
+  try {
+    const sh = madadSheets(DB), bytes = madadXlsx(sh, { title: 'مداد — كل البيانات' }), d = isoDate(today());
+    downloadBlob(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `madad-${d}.xlsx`);
+    log('update', `تصدير Excel بكل البيانات (${sh.map(s => s.name + ': ' + s.rows.length).join('، ')})`); save();
+    toast('اتنزل ملف Excel');
+  } catch (e) { toast('تعذّر التصدير: ' + e.message, 'danger'); }
+}
+function bkBind() { $$('[data-bkexp]').forEach(b => b.onclick = backupExport); $$('[data-bkres]').forEach(b => b.onclick = backupRestore); $$('[data-xlsx]').forEach(b => b.onclick = excelExport); }
 // ربط بالواجهة: كارت في صفحة الموظفين، وتنبيه في الرئيسية لو النسخة قديمة
 { const vu = VIEWS.users, au = AFTER.users; VIEWS.users = () => bkCard() + vu(); AFTER.users = () => { au && au(); bkBind(); }; }
 { const vd = VIEWS.dashboard, ad = AFTER.dashboard; VIEWS.dashboard = () => bkBanner() + vd(); AFTER.dashboard = () => { ad && ad(); bkBind(); }; }
@@ -19042,7 +19206,7 @@ let DRV = null, DRV_LOADING = false;
 async function drvLoad(force) {
   if (!Sync.connected || DRV_LOADING) return; if (DRV && !force) return;
   DRV_LOADING = true;
-  try { DRV = await Sync.call('app_drive_status'); try { DRV.last_ok ? localStorage.setItem('madad-drive-last', DRV.last_ok) : localStorage.removeItem('madad-drive-last'); } catch (e) { } } catch (e) { DRV = { error: e.message }; }
+  try { DRV = await Sync.call('app_drive_status'); try { DRV.last_ok ? localStorage.setItem('madad-drive-last', DRV.last_ok) : localStorage.removeItem('madad-drive-last'); DRV.connected ? localStorage.setItem('madad-drive-on', '1') : localStorage.removeItem('madad-drive-on'); } catch (e) { } } catch (e) { DRV = { error: e.message }; }
   DRV_LOADING = false;
   if (ME && (VIEW === 'users' || VIEW === 'dashboard') && !document.querySelector('#modal > *')) render();
 }
@@ -19074,7 +19238,7 @@ function driveCard() {
       <div class="col-md-6"><i class="bi bi-person-circle"></i> الحساب: <b class="ltr-cell">${esc(DRV.email || '—')}</b></div>
       <div class="col-md-6"><i class="bi bi-folder2-open"></i> الفولدر: ${DRV.folder_id ? `<a href="https://drive.google.com/drive/folders/${encodeURIComponent(DRV.folder_id)}" target="_blank" rel="noopener">مداد - نسخ احتياطية</a>` : '—'}</div>
       <div class="col-md-6"><i class="bi bi-check2-circle"></i> آخر نسخة: <b>${drvWhen(DRV.last_ok)}</b>${DRV.last_size ? ` <span class="text-muted">(${fmtN(Math.round(DRV.last_size / 1024))} KB)</span>` : ''}</div>
-      <div class="col-md-6"><i class="bi bi-calendar-week"></i> التلقائي: كل <b>جمعة 3 الفجر</b> · بيحتفظ بآخر ${DRV.keep || 12} نسخة</div>
+      <div class="col-md-6"><i class="bi bi-calendar-week"></i> التلقائي: كل <b>جمعة 3 الفجر</b> · بيحتفظ بآخر ${DRV.keep || 12} نسخة · ومعاها ملف Excel بكل البيانات</div>
       <div class="col-md-6"><i class="bi bi-paperclip"></i> المرفقات على Drive: <b>${fmtN(DRV.files_backed || 0)}</b> من ${fmtN(DRV.files_total || 0)}</div>
     </div>
     ${DRV.last_error ? `<div class="${DRV.last_error.startsWith('فاضل') ? 'text-muted' : 'text-danger'} mb-2"><i class="bi bi-info-circle"></i> ${esc(DRV.last_error)}</div>` : ''}
@@ -19097,6 +19261,7 @@ function drvConnect() {
 // رجوع من صفحة جوجل: ?code=…&state=…
 function drvCatchRedirect() {
   const p = new URLSearchParams(location.search); if (!p.has('state') || !(p.has('code') || p.has('error'))) return;
+  if (String(p.get('state')).startsWith('rc_')) return;   // ده رجوع من استرجاع كلمة المرور بالجيميل (account.js)
   let ok = false; try { ok = p.get('state') === sessionStorage.getItem(DRV_STATE); sessionStorage.removeItem(DRV_STATE); } catch (e) { }
   history.replaceState(null, '', location.pathname + location.hash);
   if (!ok) return;
@@ -19304,7 +19469,7 @@ function showCodes(me, codes) {
     if (!me || me.role !== 'admin' || !$('#aName')) return;
     $('#aName').insertAdjacentHTML('beforebegin', `<label class="form-label">اسم الدخول (username) *</label><input id="aUser" class="form-control mb-1 ltr-cell" dir="ltr" value="${esc(me.username)}" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="small text-muted mb-2">حروف إنجليزية صغيرة وأرقام. لو غيرته هتدخل بيه من المرة الجاية.</div>`);
     $('#aNew2').insertAdjacentHTML('afterend', `<div class="border-top mt-3 pt-3"><div class="fw-semibold mb-1"><i class="bi bi-life-preserver text-gold"></i> استرجاع الحساب لو نسيت كلمة المرور</div>
-      <div class="small text-muted mb-2">${rcLeft(me) ? `عندك ${rcLeft(me)} رمز استرجاع${me.rcAt ? ` (اتعملت ${ltr(isoDate(new Date(me.rcAt)))})` : ''}.` : '<span class="text-danger">لسه ماعملتش رموز استرجاع — لو نسيت كلمة المرور مش هتقدر تدخل.</span>'}</div>
+      <div class="small text-muted mb-2">${(() => { try { return localStorage.getItem('madad-drive-on') === '1'; } catch (e) { return false; } })() ? 'لو نسيت كلمة المرور: «نسيت كلمة المرور؟» في صفحة الدخول ← تأكيد بالجيميل المربوط بـ Google Drive.' : 'اربط Google Drive عشان تقدر تسترجع بالجيميل.'} ${rcLeft(me) ? `وعندك كمان ${rcLeft(me)} رمز استرجاع احتياطي.` : 'وممكن تعمل رموز استرجاع احتياطية.'}</div>
       <button type="button" class="btn btn-sm btn-outline-primary" id="aRc"><i class="bi bi-key"></i> ${rcLeft(me) ? 'اعمل رموز جديدة' : 'اعمل رموز استرجاع'}</button></div>`);
     $('#aRc').onclick = () => { $('#modal').innerHTML = ''; recoveryCodesForm(); };
     const ok = $('#modal [data-ok]'), h0 = ok.onclick;
@@ -19327,25 +19492,66 @@ function showCodes(me, codes) {
 })();
 
 // "نسيت كلمة المرور؟" في صفحة الدخول
-function forgotForm() {
-  modal('نسيت كلمة المرور؟', `<div class="mb-3"><b>موظف؟</b> كلم مدير النظام يحطلك كلمة مرور جديدة من «الموظفون والصلاحيات» ← تعديل.</div>
-    <div class="border-top pt-3"><b>مدير النظام؟</b> ادخل برمز من رموز الاسترجاع اللي حفظتها:</div>
+//  - مدير النظام: يدخل بالجيميل المربوط بالنسخ الاحتياطي على Drive → الخادم يتأكد إنه نفس الإيميل → كلمة مرور جديدة
+//  - احتياطي: رمز استرجاع (لو Drive مش مربوط)
+const RC_G = 'madad-rc-google';
+async function forgotForm() {
+  let cfg = null; try { cfg = await Sync.rpc('app_public_cfg', {}); } catch (e) { }
+  const g = cfg && cfg.recover && cfg.client_id;
+  modal('نسيت كلمة المرور؟', `<div class="mb-3 small"><b>موظف؟</b> كلم مدير النظام يحطلك كلمة مرور جديدة من «الموظفون والصلاحيات» ← تعديل.</div>
+    <div class="border-top pt-3"><b>مدير النظام؟</b>${g ? ` ادخل بالجيميل المربوط بالنسخ الاحتياطي: <b class="ltr-cell">${esc(cfg.email_hint || '')}</b>` : ''}</div>
     <label class="form-label mt-2">اسم الدخول *</label><input id="fgUser" class="form-control ltr-cell mb-2" dir="ltr" autocomplete="username" autocapitalize="off">
-    <label class="form-label">رمز الاسترجاع *</label><input id="fgCode" class="form-control ltr-cell mb-2" dir="ltr" placeholder="ABCDE-FGHJK" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false">
     <label class="form-label">كلمة المرور الجديدة *</label><input id="fgNew" type="password" class="form-control mb-2" autocomplete="new-password">
-    <label class="form-label">تأكيد كلمة المرور *</label><input id="fgNew2" type="password" class="form-control" autocomplete="new-password">
-    <div class="small text-muted mt-2">محتاج إنترنت. كل رمز بيشتغل مرة واحدة.</div>`, async () => {
-    const un = $('#fgUser').value.trim().toLowerCase(), code = $('#fgCode').value, p1 = $('#fgNew').value;
-    if (!un || rcNorm(code).length < 8) throw new Error('اكتب اسم الدخول ورمز الاسترجاع');
+    <label class="form-label">تأكيد كلمة المرور *</label><input id="fgNew2" type="password" class="form-control mb-2" autocomplete="new-password">
+    ${g ? `<button type="button" class="btn btn-primary w-100" id="fgGoogle"><i class="bi bi-google"></i> تأكيد بحساب جوجل</button>
+      <div class="small text-muted mt-2">هتفتح صفحة جوجل، اختار الجيميل ده. لو دخلت بإيميل تاني الخادم هيرفض.</div>` : `<div class="alert alert-light small mb-2">الاسترجاع بالجيميل بيشتغل بعد ربط Google Drive من «الموظفون والصلاحيات».</div>`}
+    <details class="mt-3" ${g ? '' : 'open'}><summary class="small">عندي رمز استرجاع</summary>
+      <input id="fgCode" class="form-control ltr-cell mt-2" dir="ltr" placeholder="ABCDE-FGHJK" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false">
+      <button type="button" class="btn btn-outline-primary btn-sm mt-2" id="fgByCode">تغيير كلمة المرور بالرمز</button></details>
+    <div class="small text-muted mt-2">محتاج إنترنت.</div>`, null);
+  $('#modal [data-ok]')?.remove();
+  const read = () => {
+    const un = $('#fgUser').value.trim().toLowerCase(), p1 = $('#fgNew').value;
+    if (!un) throw new Error('اكتب اسم الدخول');
     pwPolicy(p1); if (p1 !== $('#fgNew2').value) throw new Error('التأكيد غير مطابق');
-    let r; try { r = await Sync.rpc('app_recover', { p_user: un, p_code: code, p_pw: pwMake(p1) }); } catch (e) { throw new Error(e.offline ? 'محتاج إنترنت لاسترجاع الحساب' : 'تعذّر الاسترجاع: ' + String(e.message).slice(0, 120)); }
-    if (r && r.error === 'locked') throw new Error(`محاولات كتير غلط — جرّب بعد ${r.minutes} دقيقة`);
-    if (r && r.error) throw new Error('اسم الدخول أو رمز الاسترجاع غلط (أو الرمز اتستخدم قبل كده)');
-    $('#lu').value = un; $('#lp').value = p1;
+    return { un, p1 };
+  };
+  const err = m => { $('#mErr').textContent = m; };
+  $('#fgGoogle') && ($('#fgGoogle').onclick = () => {
+    let v; try { v = read(); } catch (e) { return err(e.message); }
+    const st = 'rc_' + hex(crypto.getRandomValues(new Uint8Array(16)));
+    try { sessionStorage.setItem(RC_G, JSON.stringify({ st, u: v.un, pw: pwMake(v.p1), at: Date.now() })); } catch (e) { return err('المتصفح مانع التخزين المؤقت'); }
+    const q = new URLSearchParams({ client_id: cfg.client_id, redirect_uri: drvRedirect(), response_type: 'code', scope: 'openid email', prompt: 'select_account', state: st });
+    location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + q;
+  });
+  $('#fgByCode').onclick = async () => {
+    let v; try { v = read(); } catch (e) { return err(e.message); }
+    const code = $('#fgCode').value; if (rcNorm(code).length < 8) return err('اكتب رمز الاسترجاع');
+    let r; try { r = await Sync.rpc('app_recover', { p_user: v.un, p_code: code, p_pw: pwMake(v.p1) }); } catch (e) { return err(e.offline ? 'محتاج إنترنت لاسترجاع الحساب' : 'تعذّر الاسترجاع: ' + String(e.message).slice(0, 120)); }
+    if (r && r.error === 'locked') return err(`محاولات كتير غلط — جرّب بعد ${r.minutes} دقيقة`);
+    if (r && r.error) return err('اسم الدخول أو رمز الاسترجاع غلط (أو الرمز اتستخدم قبل كده)');
+    $('#modal').innerHTML = ''; $('#lu').value = v.un; $('#lp').value = v.p1;
     toast(`تم تغيير كلمة المرور${r.left != null ? ` — فاضل ${r.left} رمز استرجاع` : ''}`);
     setTimeout(() => $('#loginForm')?.requestSubmit(), 300);
-  }, 'تغيير كلمة المرور', 'btn-primary');
+  };
 }
+// رجوع من جوجل بعد "تأكيد بحساب جوجل"
+(async () => {
+  const p = new URLSearchParams(location.search), st = p.get('state');
+  if (!st || !st.startsWith('rc_')) return;
+  history.replaceState(null, '', location.pathname + location.hash);
+  let x = null; try { x = JSON.parse(sessionStorage.getItem(RC_G) || 'null'); sessionStorage.removeItem(RC_G); } catch (e) { }
+  const later = (m, t) => setTimeout(() => toast(m, t), 600);
+  if (!x || x.st !== st) return later('طلب الاسترجاع ده مش من الجهاز ده — ابدأ من «نسيت كلمة المرور؟» تاني', 'warning');
+  if (p.get('error')) return later(p.get('error') === 'access_denied' ? 'اتلغى من صفحة جوجل' : 'جوجل رجّع خطأ: ' + p.get('error'), 'warning');
+  if (Date.now() - x.at > 9 * 60000) return later('الطلب انتهى — ابدأ تاني', 'warning');
+  later('جاري التأكد من حساب جوجل…');
+  let j = {};
+  try { const r = await fetch(`${SUPA_URL}/functions/v1/drive-backup`, { method: 'POST', headers: { apikey: SUPA_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'recover', code: p.get('code'), redirect_uri: drvRedirect(), username: x.u, pw: x.pw }) }); j = await r.json().catch(() => ({})); if (!r.ok && !j.error) j.error = 'HTTP ' + r.status; }
+  catch (e) { j = { error: 'مفيش اتصال بالإنترنت' }; }
+  if (j.error) return later('تعذّر الاسترجاع: ' + j.error, 'danger');
+  setTimeout(() => { toast('تم تغيير كلمة المرور — ادخل بالكلمة الجديدة'); const u = $('#lu'); if (u) { u.value = x.u; $('#lp')?.focus(); } }, 700);
+})();
 (() => {
   const r0 = render;
   render = function () {
@@ -19360,7 +19566,7 @@ function forgotForm() {
 
 // تذكير لمدير النظام لو مفيش رموز استرجاع
 { const vd = VIEWS.dashboard, ad = AFTER.dashboard;
-  VIEWS.dashboard = () => { const me = ME && DB.users.find(u => u.id === ME.id); const nag = me && me.role === 'admin' && !rcLeft(me) && Sync.connected ? `<div class="alert alert-info d-flex align-items-center flex-wrap gap-2 mb-3"><i class="bi bi-life-preserver fs-5"></i><div class="me-auto">اعمل <b>رموز استرجاع</b> لحسابك — لو نسيت كلمة المرور هي الطريقة الوحيدة إنك تدخل.</div><button class="btn btn-sm btn-primary" data-rcnow>اعملها دلوقتي</button></div>` : ''; return nag + vd(); };
+  VIEWS.dashboard = () => { const me = ME && DB.users.find(u => u.id === ME.id); const driveOn = (() => { try { return localStorage.getItem('madad-drive-on') === '1'; } catch (e) { return false; } })(); const nag = me && me.role === 'admin' && !rcLeft(me) && !driveOn && Sync.connected ? `<div class="alert alert-info d-flex align-items-center flex-wrap gap-2 mb-3"><i class="bi bi-life-preserver fs-5"></i><div class="me-auto">لو نسيت كلمة المرور: اربط <b>Google Drive</b> (الاسترجاع بيبقى بالجيميل)، أو اعمل <b>رموز استرجاع</b>.</div><button class="btn btn-sm btn-primary" data-rcnow>اعملها دلوقتي</button></div>` : ''; return nag + vd(); };
   AFTER.dashboard = () => { ad && ad(); $$('[data-rcnow]').forEach(b => b.onclick = recoveryCodesForm); };
 }
 
