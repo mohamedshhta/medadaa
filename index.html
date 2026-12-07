@@ -19151,6 +19151,220 @@ drvCatchRedirect();
 setTimeout(drvFinishConnect, 1500);
 
 // =====================================================================
+//  الصرف لحالة "تسجيل سريع" وهي لسه قيد المراجعة
+//  - يظهر تحذير وتأكيد قبل الصرف
+//  - يتعمل للحالة ملف مؤقت (في الأرشيف: قيد المراجعة) والصرف يتسجل فيه زي أي ملف
+//  - جنب الاسم: «قيد المراجعة» و«تم الصرف له من قبل»
+//  - لما البحث يتعتمد: نفس الملف يبقى ملف عادي بكل سجل صرفه · لو اترفض: الملف يروح الأرشيف كمرفوض وسجله محفوظ
+// =====================================================================
+const isProv = b => !!(b && b.provisional && b.archived && b.archived.status === 'review');
+const quickStudyOf = nid => { const n = normDigits(nid || ''); return DB.studies.find(s => s.quick && s.status === 'review' && normDigits(s.data.nid || '') === n); };
+function provBadge(b) {
+  if (!isProv(b)) return '';
+  const n = DB.dists.filter(d => d.ben === b.id && d.status === 'completed').length;
+  return ` <span class="badge bg-warning text-dark" title="تسجيل سريع — البحث لسه ماتراجعش">قيد المراجعة</span>${n ? ` <span class="badge bg-info-subtle text-info-emphasis" title="${n} عملية صرف أثناء المراجعة">تم الصرف له من قبل${n > 1 ? ` (${n})` : ''}</span>` : ''}`;
+}
+
+// ملف مؤقت من بحث التسجيل السريع (بنفس طريقة الاعتماد، بس يفضل في الأرشيف قيد المراجعة)
+function provisionalBen(st) {
+  if (st.benId && ben(st.benId)) return ben(st.benId);
+  const b = approveStudy(st);
+  b.provisional = true; b.status = 'active';
+  b.archived = { status: 'review', reason: 'تسجيل سريع — قيد المراجعة (اتعمل ملف مؤقت للصرف)', at: new Date().toISOString(), by: ME.id };
+  log('create', `ملف مؤقت ${b.code} لحالة تسجيل سريع قيد المراجعة (بحث ${st.id}) — للصرف قبل المراجعة`);
+  save(); return b;
+}
+
+function quickCard(st, info) {
+  const okDist = can('distribute') || can('approve_override');
+  const prev = st.benId ? DB.dists.filter(d => d.ben === st.benId && d.status === 'completed') : [];
+  return `<div class="card"><div class="card-body">
+    <div class="alert-level yellow mb-3"><i class="bi bi-lightning-charge-fill"></i><div>الحالة دي متسجلة <b>تسجيل سريع</b> — <b>قيد المراجعة</b>
+      <div class="small fw-normal">${esc(st.data.name || '—')} · ${ltr(maskNid(info.nid))} · بحث حالة رقم <a href="javascript:void 0" data-go="study:${st.id}">${st.id}</a>${st.data.reason ? ' · ' + esc(st.data.reason) : ''}</div>
+      ${prev.length ? `<div class="small fw-normal mt-1"><i class="bi bi-info-circle"></i> اتصرف لها قبل كده ${prev.length} مرة وهي قيد المراجعة</div>` : ''}</div></div>
+    ${okDist ? `<button class="btn btn-warning w-100 big-btn" data-qdist="${st.id}"><i class="bi bi-exclamation-triangle"></i> صرف رغم إنها قيد المراجعة</button>
+      <div class="small text-muted mt-2">الصرف هيتسجل في ملف الحالة، وجنب اسمها هيفضل مكتوب «قيد المراجعة» لحد ما البحث يتعتمد.</div>`
+      : '<div class="text-muted small">مفيش عندك صلاحية صرف.</div>'}
+  </div></div>`;
+}
+function quickConfirm(stId) {
+  const st = DB.studies.find(s => s.id === stId); if (!st) return;
+  const p = prog(SCAN.prog);
+  modal('تأكيد الصرف لحالة قيد المراجعة', `<div class="alert alert-warning"><i class="bi bi-exclamation-triangle-fill"></i> <b>${esc(st.data.name || '')}</b> متسجلة تسجيل سريع، وبيانات البحث لسه <b>ماتراجعتش ولا اتعتمدت</b>.</div>
+    <p class="mb-1">هل متأكد إنك عاوز تصرف لها${p ? ` من «${esc(p.name)}»` : ''}؟</p>
+    <ul class="small text-muted mb-0"><li>الصرف هيتسجل في ملف الحالة وفي سجل الصرف باسمك.</li><li>قواعد التكرار ومواعيد الصرف هتتطبق عادي.</li><li>لو البحث اترفض بعد كده، الملف هيروح الأرشيف وسجل الصرف هيفضل محفوظ.</li></ul>`, () => {
+    const b = provisionalBen(st);
+    toast(`اتعمل ملف مؤقت ${b.code} — كمّل الصرف`, 'warning');
+    setTimeout(() => lookup(null, b.id, SCAN.method || 'manual'), 50);
+  }, 'أيوه، متأكد', 'btn-warning');
+}
+
+// --- ربط بالبرنامج ---
+// 1) البحث بالرقم القومي: لو مش مسجل كملف بس فيه تسجيل سريع قيد المراجعة
+(() => {
+  const l0 = lookup;
+  lookup = function (nidRaw, benId, method) {
+    if (!benId && SCAN.prog) {
+      let info = null; const pc = parseCode(nidRaw);
+      if (!pc) { try { info = parseNid(nidRaw); } catch (e) { } }
+      if (info && !DB.bens.some(x => x.nid === info.nid)) {
+        const st = quickStudyOf(info.nid);
+        if (st) { SCAN.nid = info.nid; SCAN.result = quickCard(st, info); return render(); }
+      }
+    }
+    const r = l0.apply(this, arguments);
+    const b = benId ? ben(benId) : (() => { try { const n = parseNid(nidRaw).nid; return DB.bens.find(x => x.nid === n); } catch (e) { return null; } })();
+    if (isProv(b) && SCAN.result && !SCAN.result.includes('data-provnote')) {
+      SCAN.result = SCAN.result.replace(`${esc(b.name)}</a>`, `${esc(b.name)}</a>${provBadge(b)}`)
+        .replace('<div class="alert-level ', `<div class="alert alert-warning py-2 small" data-provnote><i class="bi bi-lightning-charge"></i> ملف مؤقت من تسجيل سريع — <b>قيد المراجعة</b>. الصرف مسموح بعد التأكيد، وهيتسجل في الملف.</div><div class="alert-level `);
+      render();
+    }
+    return r;
+  };
+})();
+// 2) التقييم: الملف المؤقت مايتمنعش بسبب إنه في الأرشيف (المراجعة) — باقي القواعد زي ما هي
+(() => {
+  const e0 = evaluate;
+  evaluate = function (b, p, qty, amount) {
+    if (isProv(b)) { const c = { ...b }; delete c.archived; return e0.call(this, c, p, qty, amount); }
+    return e0.apply(this, arguments);
+  };
+})();
+// 3) كل صرف لملف مؤقت يتعلّم عليه
+(() => {
+  const d0 = distribute;
+  distribute = function (args) {
+    const d = d0.apply(this, arguments), b = ben(args && args.benId);
+    if (d && isProv(b)) { d.underReview = true; d.notes = [d.notes, 'صرف أثناء مراجعة التسجيل السريع'].filter(Boolean).join(' — '); save(); }
+    return d;
+  };
+})();
+// 4) الاعتماد يحوّل الملف المؤقت لملف عادي
+(() => { const a0 = approveStudy; approveStudy = function (st) { const b = a0.apply(this, arguments); if (b && b.provisional && !b.archived) { delete b.provisional; save(); } return b; }; })();
+// 5) زرار الصرف في نتيجة المسح
+{ const as = AFTER.scan; AFTER.scan = () => { as && as(); $$('[data-qdist]').forEach(x => x.onclick = () => quickConfirm(+x.dataset.qdist)); }; }
+// 6) جنب الاسم في ملف الحالة / الأرشيف / بحث الحالة
+{
+  const vc = VIEWS.case;
+  VIEWS.case = () => {
+    const h = vc(), b = ben(VID); if (!isProv(b)) return h;
+    const st = DB.studies.find(s => s.benId === b.id), n = DB.dists.filter(d => d.ben === b.id && d.status === 'completed').length;
+    return `<div class="alert alert-warning d-flex align-items-center gap-2 mb-3"><i class="bi bi-lightning-charge-fill fs-5"></i><div class="me-auto"><b>${esc(b.name)}</b>${provBadge(b)}<div class="small">ملف مؤقت من تسجيل سريع — البحث لسه قيد المراجعة${n ? ` · اتصرف له ${n} مرة` : ''}.</div></div>${st ? `<a href="javascript:void 0" class="btn btn-sm btn-outline-dark" data-go="study:${st.id}">بحث الحالة ${st.id}</a>` : ''}</div>` + h;
+  };
+  const va = VIEWS.archive;
+  VIEWS.archive = () => { let h = va(); DB.bens.filter(isProv).forEach(b => { for (const t of [`<b>${esc(b.name)}</b>`, `<b class="text-primary">${esc(b.name)}</b>`]) h = h.split(t).join(t + provBadge(b)); }); return h; };
+  const vs = VIEWS.study;
+  VIEWS.study = () => {
+    const h = vs(), st = DB.studies.find(s => s.id === VID), b = st && st.benId && ben(st.benId);
+    if (!st || !isProv(b)) return h;
+    const n = DB.dists.filter(d => d.ben === b.id && d.status === 'completed').length;
+    return `<div class="alert alert-info d-flex align-items-center gap-2 mb-3"><i class="bi bi-box-seam"></i><div class="me-auto">الحالة دي ليها ملف مؤقت <span class="code-chip">${b.code}</span>${provBadge(b)}${n ? ` — اتصرف لها ${n} مرة أثناء المراجعة` : ''}. لما تعتمد البحث، الملف ده هيبقى ملف عادي بسجل صرفه.</div><a href="javascript:void 0" class="btn btn-sm btn-outline-primary" data-go="case:${b.id}">فتح الملف</a></div>` + h;
+  };
+}
+
+// =====================================================================
+//  الحساب: تعديل اسم الدخول لمدير النظام · رموز استرجاع الحساب · "نسيت كلمة المرور؟"
+// =====================================================================
+const RC_N = 8, RC_ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';   // من غير 0/O و1/I عشان ماتتلخبطش
+const rcNorm = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const rcHash = (salt, code) => hex(SHA256(new TextEncoder().encode(salt + rcNorm(code))));
+function rcGen() { const b = crypto.getRandomValues(new Uint8Array(10)); let s = ''; b.forEach(x => { s += RC_ALPHA[x % RC_ALPHA.length]; }); return s.slice(0, 5) + '-' + s.slice(5); }
+const rcLeft = u => (u && Array.isArray(u.rc)) ? u.rc.length : 0;
+
+// رموز الاسترجاع: بتتعرض مرة واحدة بس، والمتخزن نسخة مشفرة
+function recoveryCodesForm() {
+  const me = DB.users.find(u => u.id === ME.id); if (!me || me.role !== 'admin') return;
+  modal('رموز استرجاع الحساب', `<p>لو نسيت كلمة المرور، تقدر تدخل برمز من الرموز دي من «نسيت كلمة المرور؟» في صفحة الدخول. <b>كل رمز بيشتغل مرة واحدة.</b></p>
+    ${rcLeft(me) ? `<div class="alert alert-warning small">عندك دلوقتي ${rcLeft(me)} رمز. عمل رموز جديدة <b>بيلغي القديمة</b>.</div>` : ''}
+    <label class="form-label">كلمة مرورك الحالية للتأكيد *</label><input type="password" id="rcPw" class="form-control" autocomplete="current-password">`, () => {
+    if (!pwCheck(me, $('#rcPw').value)) throw new Error('كلمة المرور غير صحيحة');
+    const codes = Array.from({ length: RC_N }, rcGen);
+    me.rc = codes.map(c => { const s = hex(crypto.getRandomValues(new Uint8Array(8))); return { s, h: rcHash(s, c) }; });
+    me.rcAt = new Date().toISOString();
+    log('user', `إنشاء ${RC_N} رموز استرجاع جديدة لحساب ${me.username}`); save();
+    setTimeout(() => showCodes(me, codes), 50);
+  }, 'اعمل الرموز', 'btn-primary');
+}
+function showCodes(me, codes) {
+  const txt = `مداد — رموز استرجاع حساب «${me.username}»\nاتعملت: ${new Date().toLocaleString('ar-EG')}\nكل رمز بيشتغل مرة واحدة. احتفظ بيهم في مكان آمن بعيد عن الموبايل.\n\n${codes.map((c, i) => `${i + 1}. ${c}`).join('\n')}\n\nالموقع: ${location.origin + location.pathname}`;
+  modal('احفظ الرموز دي دلوقتي', `<div class="alert alert-danger small"><i class="bi bi-exclamation-octagon"></i> الرموز دي <b>مش هتظهر تاني</b>. نزّلها أو اطبعها أو اكتبها في ورقة واحتفظ بيها في مكان آمن.</div>
+    <div class="row g-2 mb-3" dir="ltr">${codes.map((c, i) => `<div class="col-6"><div class="border rounded-3 p-2 text-center" style="font-family:ui-monospace,monospace;font-size:1.05rem;letter-spacing:.06em"><span class="text-muted small me-1">${i + 1}.</span>${c}</div></div>`).join('')}</div>
+    <div class="d-flex gap-2 flex-wrap"><button class="btn btn-gold" id="rcDl"><i class="bi bi-download"></i> تنزيل كملف</button><button class="btn btn-outline-secondary" id="rcCopy"><i class="bi bi-clipboard"></i> نسخ</button><button class="btn btn-outline-secondary" id="rcPrint"><i class="bi bi-printer"></i> طباعة</button></div>`, () => { }, 'حفظتهم', 'btn-primary');
+  $('#rcDl').onclick = () => downloadBlob(new Blob(['﻿' + txt], { type: 'text/plain;charset=utf-8' }), `madad-recovery-${me.username}.txt`);
+  $('#rcCopy').onclick = () => navigator.clipboard?.writeText(txt).then(() => toast('اتنسخت'));
+  $('#rcPrint').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('المتصفح منع نافذة الطباعة', 'warning'); w.document.write(`<pre dir="rtl" style="font:16px/1.9 system-ui;padding:24px;white-space:pre-wrap">${esc(txt)}</pre>`); w.document.close(); w.focus(); w.print(); };
+}
+
+// "حسابي" لمدير النظام: يقدر يغيّر اسم الدخول كمان + زرار رموز الاسترجاع
+(() => {
+  const a0 = accountForm;
+  accountForm = function () {
+    a0.apply(this, arguments);
+    const me = DB.users.find(u => u.id === ME.id);
+    if (!me || me.role !== 'admin' || !$('#aName')) return;
+    $('#aName').insertAdjacentHTML('beforebegin', `<label class="form-label">اسم الدخول (username) *</label><input id="aUser" class="form-control mb-1 ltr-cell" dir="ltr" value="${esc(me.username)}" autocomplete="off" autocapitalize="off" spellcheck="false"><div class="small text-muted mb-2">حروف إنجليزية صغيرة وأرقام. لو غيرته هتدخل بيه من المرة الجاية.</div>`);
+    $('#aNew2').insertAdjacentHTML('afterend', `<div class="border-top mt-3 pt-3"><div class="fw-semibold mb-1"><i class="bi bi-life-preserver text-gold"></i> استرجاع الحساب لو نسيت كلمة المرور</div>
+      <div class="small text-muted mb-2">${rcLeft(me) ? `عندك ${rcLeft(me)} رمز استرجاع${me.rcAt ? ` (اتعملت ${ltr(isoDate(new Date(me.rcAt)))})` : ''}.` : '<span class="text-danger">لسه ماعملتش رموز استرجاع — لو نسيت كلمة المرور مش هتقدر تدخل.</span>'}</div>
+      <button type="button" class="btn btn-sm btn-outline-primary" id="aRc"><i class="bi bi-key"></i> ${rcLeft(me) ? 'اعمل رموز جديدة' : 'اعمل رموز استرجاع'}</button></div>`);
+    $('#aRc').onclick = () => { $('#modal').innerHTML = ''; recoveryCodesForm(); };
+    const ok = $('#modal [data-ok]'), h0 = ok.onclick;
+    ok.onclick = async ev => {
+      const nu = ($('#aUser').value || '').trim().toLowerCase();
+      if (nu !== me.username) {
+        if (!/^[a-z0-9_.]{3,20}$/.test(nu)) { $('#mErr').textContent = 'اسم الدخول: حروف إنجليزية صغيرة وأرقام (3-20)'; return; }
+        if (DB.users.some(x => x.id !== me.id && x.username === nu)) { $('#mErr').textContent = 'اسم الدخول ده مستخدم'; return; }
+        if (!pwCheck(me, $('#aOld').value)) { $('#mErr').textContent = 'اكتب كلمة المرور الحالية عشان تغيّر اسم الدخول'; return; }
+      }
+      const before = me.username;
+      if (nu !== before && !$('#aNew').value && !$('#aNew2').value) $('#aOld').value = '';   // تغيير اسم الدخول بس، من غير كلمة مرور جديدة
+      await h0.call(ok, ev);
+      if (nu !== before && !$('#aName')) {
+        me.username = nu; log('user', `تغيير اسم الدخول: ${before} ← ${nu}`); save();
+        modal('اتغير اسم الدخول', `<p>اسم الدخول الجديد: <b class="ltr">${esc(nu)}</b></p><p class="mb-0">هنعمل خروج دلوقتي، ادخل تاني بالاسم الجديد.</p>`, async () => { try { await Sync.push(); } catch (e) { } setSession(null); document.body.innerHTML = ''; render(); }, 'تمام', 'btn-primary', () => { const x = document.querySelector('#modal [data-x]'); x && x.remove(); $$('#modal .btn-light').forEach(b => b.remove()); });
+      }
+    };
+  };
+})();
+
+// "نسيت كلمة المرور؟" في صفحة الدخول
+function forgotForm() {
+  modal('نسيت كلمة المرور؟', `<div class="mb-3"><b>موظف؟</b> كلم مدير النظام يحطلك كلمة مرور جديدة من «الموظفون والصلاحيات» ← تعديل.</div>
+    <div class="border-top pt-3"><b>مدير النظام؟</b> ادخل برمز من رموز الاسترجاع اللي حفظتها:</div>
+    <label class="form-label mt-2">اسم الدخول *</label><input id="fgUser" class="form-control ltr-cell mb-2" dir="ltr" autocomplete="username" autocapitalize="off">
+    <label class="form-label">رمز الاسترجاع *</label><input id="fgCode" class="form-control ltr-cell mb-2" dir="ltr" placeholder="ABCDE-FGHJK" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false">
+    <label class="form-label">كلمة المرور الجديدة *</label><input id="fgNew" type="password" class="form-control mb-2" autocomplete="new-password">
+    <label class="form-label">تأكيد كلمة المرور *</label><input id="fgNew2" type="password" class="form-control" autocomplete="new-password">
+    <div class="small text-muted mt-2">محتاج إنترنت. كل رمز بيشتغل مرة واحدة.</div>`, async () => {
+    const un = $('#fgUser').value.trim().toLowerCase(), code = $('#fgCode').value, p1 = $('#fgNew').value;
+    if (!un || rcNorm(code).length < 8) throw new Error('اكتب اسم الدخول ورمز الاسترجاع');
+    pwPolicy(p1); if (p1 !== $('#fgNew2').value) throw new Error('التأكيد غير مطابق');
+    let r; try { r = await Sync.rpc('app_recover', { p_user: un, p_code: code, p_pw: pwMake(p1) }); } catch (e) { throw new Error(e.offline ? 'محتاج إنترنت لاسترجاع الحساب' : 'تعذّر الاسترجاع: ' + String(e.message).slice(0, 120)); }
+    if (r && r.error === 'locked') throw new Error(`محاولات كتير غلط — جرّب بعد ${r.minutes} دقيقة`);
+    if (r && r.error) throw new Error('اسم الدخول أو رمز الاسترجاع غلط (أو الرمز اتستخدم قبل كده)');
+    $('#lu').value = un; $('#lp').value = p1;
+    toast(`تم تغيير كلمة المرور${r.left != null ? ` — فاضل ${r.left} رمز استرجاع` : ''}`);
+    setTimeout(() => $('#loginForm')?.requestSubmit(), 300);
+  }, 'تغيير كلمة المرور', 'btn-primary');
+}
+(() => {
+  const r0 = render;
+  render = function () {
+    r0.apply(this, arguments);
+    const f = $('#loginForm');
+    if (f && !$('#forgotLink')) {
+      f.querySelector('.btn-login')?.insertAdjacentHTML('afterend', `<div class="text-center mt-2"><a href="javascript:void 0" id="forgotLink" class="small">نسيت كلمة المرور؟</a></div>`);
+      $('#forgotLink').onclick = forgotForm;
+    }
+  };
+})();
+
+// تذكير لمدير النظام لو مفيش رموز استرجاع
+{ const vd = VIEWS.dashboard, ad = AFTER.dashboard;
+  VIEWS.dashboard = () => { const me = ME && DB.users.find(u => u.id === ME.id); const nag = me && me.role === 'admin' && !rcLeft(me) && Sync.connected ? `<div class="alert alert-info d-flex align-items-center flex-wrap gap-2 mb-3"><i class="bi bi-life-preserver fs-5"></i><div class="me-auto">اعمل <b>رموز استرجاع</b> لحسابك — لو نسيت كلمة المرور هي الطريقة الوحيدة إنك تدخل.</div><button class="btn btn-sm btn-primary" data-rcnow>اعملها دلوقتي</button></div>` : ''; return nag + vd(); };
+  AFTER.dashboard = () => { ad && ad(); $$('[data-rcnow]').forEach(b => b.onclick = recoveryCodesForm); };
+}
+
+// =====================================================================
 //  التطبيق على الموبايل (PWA): زرار التثبيت + تنبيه التحديث
 // =====================================================================
 const isStandalone = () => { try { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; } catch (e) { return false; } };
