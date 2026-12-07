@@ -605,6 +605,7 @@ body.mode-tre .sidebar .nav-link.active{color:#13294b}
 .pwa-upd { position: fixed; inset-inline: 0; bottom: 76px; margin: 0 auto; width: max-content; max-width: calc(100% - 24px); z-index: 1200; display: flex; align-items: center; gap: .6rem; background: var(--navy); color: #fff; padding: .55rem .6rem .55rem 1rem; border-radius: 14px; box-shadow: 0 8px 28px rgba(19,41,75,.3); font-size: .9rem; }
 @media (min-width: 992px) { .pwa-upd { bottom: 20px; } }
 @media (display-mode: standalone) { body { overscroll-behavior-y: none; } .topbar { padding-top: max(.6rem, env(safe-area-inset-top)); } }
+.drv-secret { -webkit-text-security: disc; }
 </style>
 <script type="text/plain" id="tess-core">
 var TesseractCore = (() => {
@@ -19057,8 +19058,8 @@ function driveCard() {
     <p class="mb-2">الخطوة دي مرة واحدة: اعمل مشروع على Google Cloud (الخطوات عندك في الشات)، وانسخ منه المفتاحين هنا.</p>
     <label class="form-label mb-1">Authorized redirect URI — انسخه وحطه في Google Cloud</label>
     <div class="input-group input-group-sm mb-3"><input class="form-control ltr-cell" id="drvUri" readonly value="${esc(drvRedirect())}"><button class="btn btn-outline-secondary" data-drvcopy><i class="bi bi-clipboard"></i> نسخ</button></div>
-    <label class="form-label mb-1">Client ID *</label><input id="drvId" class="form-control form-control-sm ltr-cell mb-2" placeholder="1234-abc.apps.googleusercontent.com" value="${esc(DRV.client_id || '')}" autocomplete="off">
-    <label class="form-label mb-1">Client secret *</label><input id="drvSec" type="password" class="form-control form-control-sm ltr-cell mb-1" placeholder="GOCSPX-…" autocomplete="off">
+    <label class="form-label mb-1">Client ID *</label><input id="drvId" name="madad-google-client" type="text" inputmode="url" class="form-control form-control-sm ltr-cell mb-2" placeholder="1234-abc.apps.googleusercontent.com" value="${esc(DRV.client_id || '')}" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore>
+    <label class="form-label mb-1">Client secret *</label><input id="drvSec" name="madad-google-secret" type="text" class="form-control form-control-sm ltr-cell mb-1 drv-secret" placeholder="GOCSPX-…" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore>
     <div class="text-muted mb-2">الـ secret بيتحفظ على الخادم بس، ومش بيرجع للمتصفح تاني.</div>
     <button class="btn btn-sm btn-primary" data-drvcfg><i class="bi bi-save"></i> حفظ</button></div></div>`;
   if (!DRV.connected) return head('<span class="badge bg-warning text-dark ms-auto">مش مربوط</span>') + `
@@ -19125,6 +19126,8 @@ function driveBind() {
   $$('[data-drvcfg]').forEach(b => b.onclick = async () => {
     const id = $('#drvId').value.trim(), sec = $('#drvSec').value.trim();
     if (!id || !sec) return toast('اكتب Client ID و Client secret', 'danger');
+    if (!/\.apps\.googleusercontent\.com$/.test(id)) return toast('Client ID لازم ينتهي بـ .apps.googleusercontent.com — انسخه من صفحة جوجل', 'danger');
+    if (!/^GOCSPX-/.test(sec)) return toast('Client secret لازم يبدأ بـ GOCSPX- — انسخه من صفحة جوجل', 'danger');
     b.disabled = true;
     try { await Sync.fn('drive-backup', { action: 'config', client_id: id, client_secret: sec }); log('update', 'إعداد Google Drive'); save(); toast('اتحفظ — دلوقتي دوس "ربط Google Drive"'); DRV = null; drvLoad(true); }
     catch (e) { toast(e.message, 'danger'); b.disabled = false; }
